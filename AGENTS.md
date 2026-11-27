@@ -74,6 +74,9 @@ pwsh scripts/windows/package-windows-installer.ps1
 ```
 
 - Until the backend APIs exist, `PluginController` mocks them (see `docs/TODO.md`); phone login always succeeds
+- Every backend API request (`HttpLangLiveApi::BuildRequest`) carries the client headers `X-Plugin-Version`,
+  `X-OBS-Version`, `X-OS`, `X-OS-Arch` (`core::ClientHeaders`, read once at load by `obs::CurrentClientInfo`); the
+  storage and CDN URLs the API hands out get none. The backend records them per live: agree on a rename with it first
 - After adding or removing source files, re-run the configure step (`cmake --preset ...`); the Xcode build does not
   always pick up `CMakeLists.txt` changes and fails at link time
 - Update testing: configure with `-DLANGLIVE_UPDATE_MANIFEST_URL=http://127.0.0.1:8765/latest.json` and run
@@ -130,7 +133,9 @@ pwsh scripts/windows/package-windows-installer.ps1
   tree, tagged `vX.Y.Z`, plus the GitHub Release with the production installers. This repository's history is not
   published, so GitHub's commit hashes differ from ours. Only released versions go to GitHub (it checks the GitLab
   Release), in version order; it never moves a tag or force-pushes `main`, and running it again skips what is there. The manual `sync:github:tag` job on `main`, played with
-  `SYNC_TAG=vX.Y.Z`, publishes a version whose tag pipeline had no `sync:github`. The manual `check:github-access` job on `main`
+  `SYNC_TAG=vX.Y.Z`, publishes a version whose tag pipeline had no `sync:github`. The GitHub Release gets only the installers'
+  checksums; its notes are reviewed by hand for each version and set with the manual `github:release-notes` job on
+  `main` (`scripts/ci/github-release-notes.sh`), played with `SYNC_TAG=vX.Y.Z` and `RELEASE_NOTES` (Markdown, public). The manual `check:github-access` job on `main`
   (`scripts/ci/check-github-access.sh`) checks the token can read and push (dry run) without changing anything
 - `flush-cdn:prod` runs after `deploy:prod` on the company's shared `ll` runner, the only one that reaches the
   internal CDN flush API: no checkout (`GIT_STRATEGY: none`), no keys, the API URL from the `CDN_FLUSH_URL` variable,

@@ -608,6 +608,59 @@ TEST_CASE_FIXTURE(GoLiveFixture, "go-live: a website live says so instead of the
 	controller.SetApi(nullptr);
 }
 
+TEST_CASE_FIXTURE(GoLiveFixture, "go-live: switching the scenario applies it on Start, without the check")
+{
+	FakeLangLiveApi api;
+	api.info.channels = {{"84", "Chat"}};
+	controller.SetApi(&api);
+	REQUIRE(controller.ApplyRecommendedSettings(core::Scenario::General));
+	ui::GoLiveDialog dialog(controller, nullptr);
+	dialog.show();
+	FillRequiredFields(dialog);
+	for (QRadioButton *radio : dialog.findChildren<QRadioButton *>())
+		if (radio->text() == Text("Scenario.HighQuality"))
+			radio->click();
+	api.calls.clear();
+
+	CHECK_FALSE(WithModal([&]() { FindButton(dialog, Text("GoLive.Start"))->click(); }, [](QDialog &) {}));
+	CHECK(host.state.outputWidth == 1920);
+	CHECK(host.state.outputHeight == 1080);
+	CHECK(host.state.bitrateKbps == 6000);
+	CHECK(api.calls == std::vector<std::string>{"info", "setting", "start"});
+	CHECK(host.startCount == 1);
+	controller.SetApi(nullptr);
+}
+
+TEST_CASE_FIXTURE(GoLiveFixture,
+		  "go-live: the other scenario's settings set in OBS open the check, which applies the chosen one")
+{
+	FakeLangLiveApi api;
+	api.info.channels = {{"84", "Chat"}};
+	controller.SetApi(&api);
+	REQUIRE(controller.ApplyRecommendedSettings(core::Scenario::General));
+	ui::GoLiveDialog dialog(controller, nullptr);
+	dialog.show();
+	FillRequiredFields(dialog); // general is checked
+	// The streamer then sets 1080p in OBS.
+	host.state = ValidState(core::GetStreamSpec(core::Scenario::HighQuality, core::Orientation::Landscape));
+	api.calls.clear();
+
+	QString check;
+	CHECK(WithModal([&]() { FindButton(dialog, Text("GoLive.Start"))->click(); },
+			[&](QDialog &modal) {
+				check = AllText(modal);
+				CHECK(modal.findChildren<QRadioButton *>().isEmpty()); // no second choice
+				CHECK(api.calls == std::vector<std::string>{"info"});
+				FindButton(modal, Text("Preflight.ApplyAndStart"))->click();
+			}));
+	CHECK(check.contains(Text("Preflight.ResolutionLandscape")));
+	CHECK(host.state.outputWidth == 1280);
+	CHECK(host.state.outputHeight == 720);
+	CHECK(api.calls == std::vector<std::string>{"info", "info", "setting", "start"});
+	CHECK(host.startCount == 1);
+	controller.SetApi(nullptr);
+}
+
 TEST_CASE_FIXTURE(GoLiveFixture, "go-live: wrong OBS settings open the check before the backend, which goes live")
 {
 	FakeLangLiveApi api;
@@ -615,8 +668,9 @@ TEST_CASE_FIXTURE(GoLiveFixture, "go-live: wrong OBS settings open the check bef
 	controller.SetApi(&api);
 	ui::GoLiveDialog dialog(controller, nullptr);
 	dialog.show();
+	REQUIRE(controller.ApplyRecommendedSettings(core::Scenario::General));
 	FillRequiredFields(dialog);
-	host.state.videoCodec = "hevc";
+	host.state.videoCodec = "hevc"; // changed in OBS
 	api.calls.clear();
 
 	QString check;

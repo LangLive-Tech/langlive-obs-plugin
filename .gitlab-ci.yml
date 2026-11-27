@@ -357,6 +357,21 @@ sync:github:tag:
     - '[ -n "${SYNC_TAG:-}" ] || { echo "error: play this job with the variable SYNC_TAG=vX.Y.Z" >&2; exit 1; }'
     - ./scripts/ci/sync-github.sh
 
+# Manual, on main: sets the release notes of a version's GitHub Release, which
+# sync:github makes with only the installers' checksums. The notes are reviewed
+# by hand for every version, so nothing sets them automatically. Play it with
+# SYNC_TAG=vX.Y.Z and RELEASE_NOTES (Markdown; public, so nothing internal).
+github:release-notes:
+  stage: deploy
+  tags: [obs-mac]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+  needs: []
+  script:
+    - ./scripts/ci/github-release-notes.sh
+
 # Manual: checks that each S3 key pair writes and reads only its own prefix,
 # without publishing anything. One job per key pair, each in an environment the
 # pair is scoped to (action: prepare, so no deployment is recorded). On the

@@ -26,6 +26,12 @@ struct GoLiveSettings {
 	std::string title;
 	std::string pushNotification;
 	core::Scenario scenario = core::Scenario::General;
+	// The spec the plugin last wrote into OBS (Save, Go Live, or the check
+	// dialog's apply), nullopt if none yet. Going live with it again applies
+	// nothing, so only settings changed in OBS since fail the check. Kept
+	// by the controller (the form's values are ignored).
+	std::optional<core::Scenario> appliedScenario;
+	core::Orientation appliedOrientation = core::Orientation::Landscape;
 };
 
 // One entry of a backend-provided list (channels, events).
@@ -108,10 +114,14 @@ public:
 };
 
 // A login kept across OBS sessions: the backend's token (valid for 7
-// days) and the account's nickname.
+// days), the refresh token that renews it (empty for logins without one),
+// when the plugin got the token (Unix seconds, local clock; 0 if unknown),
+// and the account's nickname.
 struct SavedSession {
 	std::string token;
 	std::string nickname;
+	std::string refreshToken;
+	long long issuedAt = 0;
 };
 
 // Local persistence for GoLiveSettings and the login. Implemented in src/obs.

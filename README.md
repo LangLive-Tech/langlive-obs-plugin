@@ -19,10 +19,12 @@ encoder settings in one click, and start or stop the broadcast without leaving O
   image and uploads it right away; a refused upload (e.g. the daily limit) keeps the previous cover.
 - **Recommended settings**: saving the go-live settings applies the resolution, frame rate,
   bitrate, and keyframe interval for the selected scenario and the account's orientation
-  (landscape / portrait).
+  (landscape / portrait). Going live with a scenario the plugin has not applied yet (e.g. just
+  switched in the form) applies it too, without asking.
 - **Pre-stream check**: before a live from the plugin starts, and again as its stream starts, the
-  plugin checks the stream settings and lists each problem that doesn't meet LangLive's
-  requirements, with a one-click fix. Streams started with OBS's own Start Streaming are never
+  plugin checks the stream settings against the selected scenario and lists each problem that doesn't
+  meet LangLive's requirements, with a one-click fix: in practice, settings changed in OBS after the
+  plugin applied them. Settings that pass are not changed. Streams started with OBS's own Start Streaming are never
   checked or changed.
 - **Diagnostics export**: bundle OBS and plugin logs, crash reports, and settings into a local
   zip file to share with LangLive support. Sensitive data is redacted, and nothing is uploaded

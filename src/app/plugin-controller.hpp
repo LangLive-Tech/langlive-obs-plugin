@@ -115,6 +115,8 @@ public:
 	// The LangLive backend. Until set, a built-in MockLangLiveApi is used.
 	// `api` must outlive its use here.
 	void SetApi(LangLiveApi *api) { api_ = api ? api : &mockApi_; }
+	// The time in Unix seconds, for the token's age; std::time by default.
+	void SetClock(std::function<long long()> clock) { clock_ = std::move(clock); }
 
 	// --- Session -----------------------------------------------------
 
@@ -238,9 +240,9 @@ public:
 	// stopping from OBS ends it the same way.
 	void EndLive();
 
-	// The scenario matching the current output resolution, falling back to
-	// the saved one when the resolution matches none.
-	core::Scenario CurrentScenario() const;
+	// The scenario of the live the pre-stream check stopped, or the saved
+	// one: the check dialog applies it.
+	core::Scenario ChosenScenario() const;
 
 	// Applies the recommended settings for a scenario and the account's
 	// orientation.
@@ -304,9 +306,9 @@ public:
 
 	// When OBS has loaded: a login restored from the last session is checked
 	// with the backend (streaming/info), so a token that is no longer valid
-	// logs out now rather than at the next Go Live; the same call recovers
-	// a live left open (RecoverUnclosedLive). A network failure keeps the
-	// login.
+	// logs out now rather than at the next Go Live (a token that expired is
+	// refreshed first, see CallWithToken); the same call recovers a live
+	// left open (RecoverUnclosedLive). A network failure keeps the login.
 	void CheckSavedLogin();
 
 	// --- Updates -------------------------------------------------------
@@ -352,7 +354,41 @@ private:
 		if (log_)
 			log_(level, message);
 	}
-	void CompleteLogin(const std::string &token, const std::string &nickname);
+	void CompleteLogin(const LoginTokens &tokens, const std::string &nickname);
+	void SaveLogin();
+	long long Now() const { return clock_(); }
+
+	// --- Refreshing the login (docs/TOKEN-REFRESH.md) ---
+	//
+	// token/refresh replaces the token and the refresh token, and the
+	// backend revokes the old ones at once. Refreshing only while no plugin
+	// live runs keeps the token a live started with valid until it ends: a
+	// lost refresh reply leaves no valid token, and the live could not be
+	// closed.
+	bool CanRefresh() const;
+	// Go Live refreshes a token this old first: at most 3 refreshes per
+	// login, so not on every Go Live.
+	bool RefreshDue() const;
+	// token/refresh, one at a time: a call while one is on its way waits for
+	// it, since sending the same refresh token twice ends the login. `done`
+	// gets ok once token_ is the new one.
+	void RefreshLogin(std::function<void(ApiError)> done);
+
+	template<typename T> struct NonDeduced {
+		using type = T;
+	};
+	template<typename... Results>
+	using TokenCall =
+		std::function<void(const std::string &token, std::function<void(ApiError, Results...)> answered)>;
+	// Sends `call` with the current token. When it answers 99303: if the
+	// token was replaced meanwhile (a refresh revoked the one it sent), sends
+	// it again with the new one; else, if CanRefresh, refreshes once and
+	// sends it again. A refusal of the refresh reaches `done` (the caller
+	// logs out as for any 99303 / 99302); a refresh not sent (no network)
+	// keeps the login and reaches `done` as that network error.
+	template<typename... Results>
+	void CallWithToken(typename NonDeduced<TokenCall<Results...>>::type call,
+			   typename NonDeduced<std::function<void(ApiError, Results...)>>::type done);
 	// Forgets the login without touching a live: for an expired login, whose
 	// live keeps streaming and is closed after the next login
 	// (RecoverUnclosedLive).
@@ -377,17 +413,28 @@ private:
 	// StartLive once streaming/info showed no live from the website: the
 	// pre-stream check, then the backend and OBS.
 	void StartCheckedLive(const GoLiveRequest &request, std::function<void(StartLiveResult)> done);
+	// StartLive after the token's refresh, if due: streaming/info first.
+	void CheckAndStartLive(const GoLiveRequest &request, std::function<void(StartLiveResult)> done);
 	// The cover the next live starts with (GoLiveInfo::coverUrl).
 	std::string EffectiveCoverUrl() const;
 	void StartWithCover(const GoLiveRequest &request, std::string coverUrl,
 			    std::function<void(StartLiveResult)> done);
 	// POST logout for a token already forgotten locally; only logged.
 	void RevokeToken(const std::string &token);
+	// Writes a scenario's spec for the account orientation into OBS and, if
+	// OBS took it, remembers it as applied (the caller saves settings_).
+	bool ApplySpecFor(core::Scenario scenario);
 	void FinishStart(ApiError error, std::function<void(StartLiveResult)> done, bool obsStartFailed = false);
 
 	MockLangLiveApi mockApi_;
 	LangLiveApi *api_ = &mockApi_;
 	std::string token_;
+	std::string refreshToken_; // empty: the login cannot be refreshed
+	long long issuedAt_ = 0;   // when token_ was received, Unix seconds
+	std::function<long long()> clock_;
+	bool refreshing_ = false; // token/refresh sent, no answer yet
+	std::vector<std::function<void(ApiError)>> refreshWaiters_;
+	bool liveStartSent_ = false;    // streaming/start sent, no answer yet
 	std::string serverCoverUrl_;    // the room's cover on the backend (streaming/info)
 	bool serverCoverKnown_ = false; // streaming/info answered since OBS started
 	// The channel the backend keeps (streaming/info). Never shown; only sent

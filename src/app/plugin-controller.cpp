@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <ctime>
 #include <utility>
 
 namespace langlive::obsplugin {
@@ -16,6 +17,8 @@ namespace {
 constexpr int kQrLoginExpirySeconds = 300;
 constexpr int kSmsResendSeconds = 90;
 constexpr int kExitCloseTimeoutSeconds = 3;
+// Go Live refreshes a token at least this old (it is valid 7 days).
+constexpr long long kRefreshAfterSeconds = 5LL * 24 * 60 * 60;
 
 bool IsValidSha256(const std::string &hex)
 {
@@ -51,11 +54,93 @@ PluginController::PluginController(StreamingHost &host, SettingsStore &store)
 	  store_(store),
 	  settings_(store.Load())
 {
+	clock_ = [] {
+		return static_cast<long long>(std::time(nullptr));
+	};
 	if (const std::optional<SavedSession> session = store_.LoadSession(); session && !session->token.empty()) {
 		loggedIn_ = true;
 		token_ = session->token;
+		refreshToken_ = session->refreshToken;
+		issuedAt_ = session->issuedAt;
 		nickname_ = session->nickname;
 	}
+}
+
+template<typename... Results>
+void PluginController::CallWithToken(typename NonDeduced<TokenCall<Results...>>::type call,
+				     typename NonDeduced<std::function<void(ApiError, Results...)>>::type done)
+{
+	const std::string token = token_;
+	TokenCall<Results...> again = call;
+	call(token, [this, token, again = std::move(again), done = std::move(done)](ApiError error,
+										    Results... results) mutable {
+		if (error.kind != ApiError::Kind::SessionExpired || !loggedIn_) {
+			done(std::move(error), std::move(results)...);
+			return;
+		}
+		if (token != token_) {
+			// Sent before a refresh, which revoked the token it carried.
+			Log(LogLevel::Info, "a call sent before the login was refreshed: sending it again");
+			again(token_, std::move(done));
+			return;
+		}
+		if (!CanRefresh()) {
+			done(std::move(error), std::move(results)...);
+			return;
+		}
+		RefreshLogin(
+			[this, error, again = std::move(again), done = std::move(done)](ApiError refreshError) mutable {
+				if (refreshError.ok() && loggedIn_) {
+					again(token_, std::move(done)); // once: another 99303 logs out
+					return;
+				}
+				const bool notSent = refreshError.kind == ApiError::Kind::Network ||
+						     refreshError.kind == ApiError::Kind::InvalidResponse;
+				done(refreshError.endsLogin() || notSent ? std::move(refreshError) : std::move(error),
+				     Results{}...);
+			});
+	});
+}
+
+bool PluginController::CanRefresh() const
+{
+	return loggedIn_ && !refreshToken_.empty() && liveSource_ != LiveSource::Plugin && !backendLiveOpen_ &&
+	       !liveStartSent_ && closingLiveId_.empty();
+}
+
+bool PluginController::RefreshDue() const
+{
+	return !refreshToken_.empty() && Now() - issuedAt_ >= kRefreshAfterSeconds;
+}
+
+void PluginController::RefreshLogin(std::function<void(ApiError)> done)
+{
+	refreshWaiters_.push_back(std::move(done));
+	if (refreshing_)
+		return;
+	refreshing_ = true;
+	const std::string refreshToken = refreshToken_;
+	Log(LogLevel::Info,
+	    "refreshing the login (token " + std::to_string((Now() - issuedAt_) / 3600) + " hours old)");
+	api_->RefreshLogin(refreshToken, [this, refreshToken](ApiError error, LoginTokens tokens) {
+		refreshing_ = false;
+		if (error.ok() && (!loggedIn_ || refreshToken_ != refreshToken))
+			error = {ApiError::Kind::Other, {}, "logged out while refreshing"};
+		if (error.ok()) {
+			token_ = std::move(tokens.token);
+			refreshToken_ = std::move(tokens.refreshToken);
+			issuedAt_ = Now();
+			SaveLogin();
+			Log(LogLevel::Info, refreshToken_.empty()
+						    ? "login refreshed; no refresh token for the next time"
+						    : "login refreshed");
+		} else {
+			Log(LogLevel::Warning,
+			    "refreshing the login failed: ret_code '" + error.code + "', " + error.message);
+		}
+		for (auto &waiter : std::exchange(refreshWaiters_, {}))
+			waiter(error);
+	});
 }
 
 void PluginController::RequestSmsCode(const std::string &countryCode, const std::string &phoneNumber,
@@ -108,13 +193,14 @@ void PluginController::LoginWithSmsCode(const std::string &countryCode, const st
 	// The number and code are not checked here: the backend decides (and
 	// the mock backend accepts anything, so login is quick to test).
 	api_->LoginWithSmsCode(core::FormatCellphone(countryCode, phoneNumber), code,
-			       [this, done = std::move(done)](ApiError error, std::string token, std::string nickname) {
+			       [this, done = std::move(done)](ApiError error, LoginTokens tokens,
+							      std::string nickname) {
 				       SmsLoginResponse response;
 				       response.message = error.message;
 				       switch (error.kind) {
 				       case ApiError::Kind::None:
 					       response.result = SmsLoginResponse::Result::Success;
-					       CompleteLogin(token, nickname);
+					       CompleteLogin(tokens, nickname);
 					       break;
 				       case ApiError::Kind::NotEligible:
 					       response.result = SmsLoginResponse::Result::NotEligible;
@@ -134,15 +220,19 @@ void PluginController::LoginWithSmsCode(const std::string &countryCode, const st
 			       });
 }
 
-void PluginController::CompleteLogin(const std::string &token, const std::string &nickname)
+void PluginController::CompleteLogin(const LoginTokens &tokens, const std::string &nickname)
 {
 	loggedIn_ = true;
-	token_ = token;
+	token_ = tokens.token;
+	refreshToken_ = tokens.refreshToken;
+	issuedAt_ = Now();
 	nickname_ = nickname;
 	// TODO: the orientation comes from streaming/info once the go-live
 	// dialog loads it.
 	orientation_ = core::Orientation::Landscape;
-	store_.SaveSession({token_, nickname_});
+	SaveLogin();
+	if (refreshToken_.empty())
+		Log(LogLevel::Info, "the login has no refresh token: it ends when the token expires");
 	// The upload belongs to the account that made it; this may be another.
 	// So does the room's cover.
 	serverCoverUrl_.clear();
@@ -154,6 +244,16 @@ void PluginController::CompleteLogin(const std::string &token, const std::string
 		store_.Save(settings_);
 	}
 	NotifyStateChanged();
+}
+
+void PluginController::SaveLogin()
+{
+	SavedSession session;
+	session.token = token_;
+	session.nickname = nickname_;
+	session.refreshToken = refreshToken_;
+	session.issuedAt = issuedAt_;
+	store_.SaveSession(session);
 }
 
 bool PluginController::HandleSessionError(const ApiError &error)
@@ -222,7 +322,7 @@ void PluginController::CheckQrLogin(std::function<void(QrLoginUpdate)> done)
 			return;
 		}
 		Log(LogLevel::Info, "logged in with a QR code");
-		CompleteLogin(state.token, state.nickname);
+		CompleteLogin({state.token, state.refreshToken}, state.nickname);
 		done({QrLoginUpdate::Result::LoggedIn, {}, 0, {}});
 		RecoverUnclosedLive();
 	});
@@ -273,6 +373,8 @@ void PluginController::ForgetLogin()
 	// needs nothing more.
 	loggedIn_ = false;
 	token_.clear();
+	refreshToken_.clear();
+	issuedAt_ = 0;
 	store_.ClearSession();
 	nickname_.clear();
 	orientation_ = core::Orientation::Landscape;
@@ -284,15 +386,17 @@ void PluginController::StoreForm(const GoLiveRequest &request)
 	GoLiveSettings form = request.settings;
 	form.uploadedCoverUrl = settings_.uploadedCoverUrl;
 	form.coverBaselineUrl = settings_.coverBaselineUrl;
+	form.appliedScenario = settings_.appliedScenario;
+	form.appliedOrientation = settings_.appliedOrientation;
 	settings_ = std::move(form);
 	store_.Save(settings_);
 }
 
 void PluginController::SaveSettings(const GoLiveRequest &request, std::function<void(SaveSettingsResult)> done)
 {
-	StoreForm(request);
 	SaveSettingsResult result;
-	result.applied = host_.ApplySpec(core::GetStreamSpec(settings_.scenario, orientation_));
+	result.applied = ApplySpecFor(request.settings.scenario);
+	StoreForm(request);
 
 	if (!loggedIn_) {
 		done(result);
@@ -301,12 +405,16 @@ void PluginController::SaveSettings(const GoLiveRequest &request, std::function<
 	// streaming/setting has no cover: covers are uploaded when chosen
 	// (UploadCover). It refuses a missing channel (ret_code 19).
 	const std::string &channel = request.channelId.empty() ? serverChannelId_ : request.channelId;
-	api_->SaveStreamingSettings(token_, {request.settings.title, request.settings.pushNotification, channel},
-				    [this, result, done = std::move(done)](ApiError error) mutable {
-					    HandleSessionError(error);
-					    result.error = std::move(error);
-					    done(std::move(result));
-				    });
+	const StreamingSettings settings{request.settings.title, request.settings.pushNotification, channel};
+	CallWithToken<>(
+		[this, settings](const std::string &token, std::function<void(ApiError)> answered) {
+			api_->SaveStreamingSettings(token, settings, std::move(answered));
+		},
+		[this, result, done = std::move(done)](ApiError error) mutable {
+			HandleSessionError(error);
+			result.error = std::move(error);
+			done(std::move(result));
+		});
 }
 
 void PluginController::UploadCover(const std::string &path, std::function<void(ApiError, std::string)> done)
@@ -317,8 +425,11 @@ void PluginController::UploadCover(const std::string &path, std::function<void(A
 	}
 	// The cropped cover goes to S3 through a pre-signed URL. The form saves
 	// covers as JPEG.
-	api_->RequestCoverUpload(
-		token_, "cover.jpg", [this, path, done = std::move(done)](ApiError error, CoverUpload upload) mutable {
+	CallWithToken<CoverUpload>(
+		[this](const std::string &token, std::function<void(ApiError, CoverUpload)> answered) {
+			api_->RequestCoverUpload(token, "cover.jpg", std::move(answered));
+		},
+		[this, path, done = std::move(done)](ApiError error, CoverUpload upload) mutable {
 			if (HandleSessionError(error) || !error.ok() || !loggedIn_) {
 				Log(LogLevel::Warning, "cover upload refused (ret_code '" + error.code + "')");
 				done(std::move(error), {});
@@ -373,52 +484,56 @@ void PluginController::LoadGoLiveInfo(std::function<void(ApiError, GoLiveInfo)> 
 		done({ApiError::Kind::SessionExpired, {}, "not logged in"}, {});
 		return;
 	}
-	api_->FetchStreamingInfo(token_, [this, done = std::move(done)](ApiError error, StreamingInfo info) {
-		if (HandleSessionError(error) || !error.ok()) {
-			done(std::move(error), {});
-			return;
-		}
+	CallWithToken<StreamingInfo>(
+		[this](const std::string &token, std::function<void(ApiError, StreamingInfo)> answered) {
+			api_->FetchStreamingInfo(token, std::move(answered));
+		},
+		[this, done = std::move(done)](ApiError error, StreamingInfo info) {
+			if (HandleSessionError(error) || !error.ok()) {
+				done(std::move(error), {});
+				return;
+			}
 
-		serverCoverUrl_ = info.coverUrl;
-		serverCoverKnown_ = true;
-		serverChannelId_ = info.channelId;
-		if (!settings_.uploadedCoverUrl.empty() && settings_.coverBaselineUrl != serverCoverUrl_) {
-			// Changed on the website, or this upload went live: the room's
-			// cover is the newer one.
-			Log(LogLevel::Info,
-			    "the room's cover changed on the backend; it replaces the one uploaded here");
-			settings_.uploadedCoverUrl.clear();
-			settings_.coverBaselineUrl.clear();
-			store_.Save(settings_);
-		}
-		if (orientation_ != info.orientation) {
-			orientation_ = info.orientation;
-			NotifyStateChanged();
-		}
+			serverCoverUrl_ = info.coverUrl;
+			serverCoverKnown_ = true;
+			serverChannelId_ = info.channelId;
+			if (!settings_.uploadedCoverUrl.empty() && settings_.coverBaselineUrl != serverCoverUrl_) {
+				// Changed on the website, or this upload went live: the room's
+				// cover is the newer one.
+				Log(LogLevel::Info,
+				    "the room's cover changed on the backend; it replaces the one uploaded here");
+				settings_.uploadedCoverUrl.clear();
+				settings_.coverBaselineUrl.clear();
+				store_.Save(settings_);
+			}
+			if (orientation_ != info.orientation) {
+				orientation_ = info.orientation;
+				NotifyStateChanged();
+			}
 
-		GoLiveInfo result;
-		for (const ApiChoice &choice : info.channels)
-			result.channels.push_back({choice.id, choice.name});
-		for (const ApiChoice &choice : info.events)
-			result.events.push_back({choice.id, choice.name});
-		result.title = info.title;
-		result.pushNotification = info.pushNotification;
-		result.coverUrl = EffectiveCoverUrl();
-		if (!IsStalePluginLive(info)) {
-			done({}, std::move(result));
-			return;
-		}
-		// The form waits for it, so Start Live is not pressed meanwhile. If it
-		// fails the form shows anyway; StartLive tries again.
-		CloseStaleLive(info.liveId,
-			       [this, result = std::move(result), done = std::move(done)](ApiError closeError) mutable {
-				       if (!loggedIn_) {
-					       done(std::move(closeError), {});
-					       return;
-				       }
-				       done({}, std::move(result));
-			       });
-	});
+			GoLiveInfo result;
+			for (const ApiChoice &choice : info.channels)
+				result.channels.push_back({choice.id, choice.name});
+			for (const ApiChoice &choice : info.events)
+				result.events.push_back({choice.id, choice.name});
+			result.title = info.title;
+			result.pushNotification = info.pushNotification;
+			result.coverUrl = EffectiveCoverUrl();
+			if (!IsStalePluginLive(info)) {
+				done({}, std::move(result));
+				return;
+			}
+			// The form waits for it, so Start Live is not pressed meanwhile. If it
+			// fails the form shows anyway; StartLive tries again.
+			CloseStaleLive(info.liveId, [this, result = std::move(result),
+						     done = std::move(done)](ApiError closeError) mutable {
+				if (!loggedIn_) {
+					done(std::move(closeError), {});
+					return;
+				}
+				done({}, std::move(result));
+			});
+		});
 }
 
 std::vector<GoLiveFieldError> PluginController::ValidateGoLive(const GoLiveRequest &request) const
@@ -451,51 +566,101 @@ void PluginController::StartLive(const GoLiveRequest &request, std::function<voi
 	// neither runs nor judges the settings by that orientation.
 	startingLive_ = true;
 	NotifyStateChanged();
-	api_->FetchStreamingInfo(token_, [this, request, done = std::move(done)](ApiError error,
-										 StreamingInfo info) mutable {
-		startingLive_ = false;
-		if (HandleSessionError(error) || !loggedIn_) {
+	if (!RefreshDue() || !CanRefresh()) {
+		CheckAndStartLive(request, std::move(done));
+		return;
+	}
+	RefreshLogin([this, request, done = std::move(done)](ApiError error) mutable {
+		if (error.endsLogin()) {
+			startingLive_ = false;
+			HandleSessionError(error);
 			FinishStart(std::move(error), std::move(done));
 			return;
 		}
-		if (error.ok() && info.live && info.platform == StreamingInfo::Platform::Web) {
-			Log(LogLevel::Info, "a live from the website is running; not going live");
-			FinishStart({ApiError::Kind::WebLiveActive, {}, "a live from the website is running"},
-				    std::move(done));
+		if (!loggedIn_) {
+			FinishStart(std::move(error), std::move(done));
 			return;
 		}
-		// Not live: the orientation is the account's.
-		if (error.ok() && !info.live && orientation_ != info.orientation)
-			orientation_ = info.orientation;
-		if (error.ok() && IsStalePluginLive(info)) {
-			// Not closed when the dialog opened (e.g. still offline then).
-			startingLive_ = true;
-			NotifyStateChanged();
-			CloseStaleLive(info.liveId,
-				       [this, request, done = std::move(done)](ApiError closeError) mutable {
-					       if (!closeError.ok() || !loggedIn_) {
-						       FinishStart(std::move(closeError), std::move(done));
-						       return;
-					       }
-					       startingLive_ = false;
-					       StartCheckedLive(request, std::move(done));
-				       });
-			return;
-		}
-		NotifyStateChanged();
-		// Other errors: streaming/start reports them.
-		StartCheckedLive(request, std::move(done));
+		// Not sent or not understood: the token is valid until day 7, and
+		// the next Go Live tries again.
+		CheckAndStartLive(request, std::move(done));
 	});
+}
+
+void PluginController::CheckAndStartLive(const GoLiveRequest &request, std::function<void(StartLiveResult)> done)
+{
+	CallWithToken<StreamingInfo>(
+		[this](const std::string &token, std::function<void(ApiError, StreamingInfo)> answered) {
+			api_->FetchStreamingInfo(token, std::move(answered));
+		},
+		[this, request, done = std::move(done)](ApiError error, StreamingInfo info) mutable {
+			startingLive_ = false;
+			if (HandleSessionError(error) || !loggedIn_) {
+				FinishStart(std::move(error), std::move(done));
+				return;
+			}
+			if (error.ok() && info.live && info.platform == StreamingInfo::Platform::Web) {
+				Log(LogLevel::Info, "a live from the website is running; not going live");
+				FinishStart({ApiError::Kind::WebLiveActive, {}, "a live from the website is running"},
+					    std::move(done));
+				return;
+			}
+			// Not live: the orientation is the account's.
+			if (error.ok() && !info.live && orientation_ != info.orientation)
+				orientation_ = info.orientation;
+			if (error.ok() && IsStalePluginLive(info)) {
+				// Not closed when the dialog opened (e.g. still offline then).
+				startingLive_ = true;
+				NotifyStateChanged();
+				CloseStaleLive(info.liveId,
+					       [this, request, done = std::move(done)](ApiError closeError) mutable {
+						       if (!closeError.ok() || !loggedIn_) {
+							       FinishStart(std::move(closeError), std::move(done));
+							       return;
+						       }
+						       startingLive_ = false;
+						       StartCheckedLive(request, std::move(done));
+					       });
+				return;
+			}
+			NotifyStateChanged();
+			// Other errors: streaming/start reports them.
+			StartCheckedLive(request, std::move(done));
+		});
 }
 
 void PluginController::StartCheckedLive(const GoLiveRequest &request, std::function<void(StartLiveResult)> done)
 {
 	StartLiveResult result;
+	// The streamer picks the scenario in the form: one the plugin has not
+	// applied (switched in the form, or never applied) is applied now, as
+	// Save would, without asking. The same scenario again applies nothing,
+	// so the check below fails only for settings changed in OBS since, or
+	// when OBS refuses them (an output such as a recording is active).
+	const bool applied = settings_.appliedScenario == request.settings.scenario &&
+			     settings_.appliedOrientation == orientation_;
+	const auto name = [](core::Scenario scenario) {
+		return std::string(scenario == core::Scenario::HighQuality ? "high quality" : "general");
+	};
+	Log(LogLevel::Info,
+	    "going live with the " + name(request.settings.scenario) + " scenario; applied before: " +
+		    (settings_.appliedScenario ? name(*settings_.appliedScenario) : std::string("none")) +
+		    (applied ? " (not applied again)" : " (applying it)"));
+	if (!applied) {
+		if (ApplySpecFor(request.settings.scenario))
+			store_.Save(settings_);
+		else
+			Log(LogLevel::Warning, "could not apply the settings of the chosen scenario before going live");
+	}
+
 	// Checked before the backend opens the live, so a live is never opened
 	// and closed right away for settings the streamer can fix first. The
 	// check runs again when the stream starts (OnStreamingStarted).
 	const core::StreamState configured = host_.ConfiguredStreamState();
-	result.violations = core::Validate(configured, orientation_);
+	// Judged by the scenario chosen in the form: settings valid for the
+	// other one (e.g. 1080p set in OBS with general chosen) fail, and the
+	// check dialog offers to apply the chosen one.
+	result.violations = core::Validate(configured, orientation_, request.settings.scenario);
 	if (!result.violations.empty()) {
 		Log(LogLevel::Warning, "pre-stream check failed before going live (" + OrientationName() +
 					       "; profile: " + core::DescribeStreamState(configured) +
@@ -512,8 +677,11 @@ void PluginController::StartCheckedLive(const GoLiveRequest &request, std::funct
 
 	// streaming/start does not keep the form for the next live; saving it
 	// first does, as the Save button would.
-	api_->SaveStreamingSettings(
-		token_, {request.settings.title, request.settings.pushNotification, request.channelId},
+	const StreamingSettings settings{request.settings.title, request.settings.pushNotification, request.channelId};
+	CallWithToken<>(
+		[this, settings](const std::string &token, std::function<void(ApiError)> answered) {
+			api_->SaveStreamingSettings(token, settings, std::move(answered));
+		},
 		[this, request, done = std::move(done)](ApiError error) mutable {
 			if (HandleSessionError(error) || !error.ok() || !loggedIn_) {
 				Log(LogLevel::Warning,
@@ -530,48 +698,57 @@ void PluginController::StartWithCover(const GoLiveRequest &request, std::string 
 {
 	StartStreamingRequest start{std::move(coverUrl), request.settings.title, request.settings.pushNotification,
 				    request.channelId,   request.mainEventId,    request.subEventId};
-	api_->StartStreaming(token_, start,
-			     [this, token = token_, start, done = std::move(done)](ApiError error,
-										   StreamTarget target) mutable {
-				     if (error.ok() && !loggedIn_ && !target.liveId.empty()) {
-					     // Logged out while the backend was opening the live: close it.
-					     Log(LogLevel::Info, "logged out while going live: closing live_id '" +
-									 target.liveId + "' on the backend");
-					     api_->CloseStreaming(token, target.liveId,
-								  [this, liveId = target.liveId](ApiError closeError) {
-									  FinishClose(liveId, closeError);
-								  });
-				     }
-				     if (HandleSessionError(error) || !error.ok() || !loggedIn_) {
-					     FinishStart(std::move(error), std::move(done));
-					     return;
-				     }
+	CallWithToken<StreamTarget>(
+		[this, start](const std::string &token, std::function<void(ApiError, StreamTarget)> answered) {
+			liveStartSent_ = true;
+			api_->StartStreaming(
+				token, start,
+				[this, token, answered = std::move(answered)](ApiError error, StreamTarget target) {
+					liveStartSent_ = false;
+					if (error.ok() && !loggedIn_ && !target.liveId.empty()) {
+						// Logged out while the backend was opening the live: close it.
+						Log(LogLevel::Info, "logged out while going live: closing live_id '" +
+									    target.liveId + "' on the backend");
+						api_->CloseStreaming(token, target.liveId,
+								     [this,
+								      liveId = target.liveId](ApiError closeError) {
+									     FinishClose(liveId, closeError);
+								     });
+					}
+					answered(std::move(error), std::move(target));
+				});
+		},
+		[this, start, done = std::move(done)](ApiError error, StreamTarget target) mutable {
+			if (HandleSessionError(error) || !error.ok() || !loggedIn_) {
+				FinishStart(std::move(error), std::move(done));
+				return;
+			}
 
-				     backendLiveOpen_ = true;
-				     backendLiveId_ = target.liveId;
-				     // The room has the cover now: the next streaming/info shows it.
-				     if (!start.coverUrl.empty())
-					     serverCoverUrl_ = start.coverUrl;
-				     if (!target.liveId.empty())
-					     store_.SaveOpenLiveId(target.liveId);
-				     Log(target.liveId.empty() ? LogLevel::Warning : LogLevel::Info,
-					 "live opened on the backend, live_id '" + target.liveId + "'");
-				     // The mock backend returns no target: OBS keeps its configured
-				     // server, so local testing streams where it always did.
-				     if (!target.serverUrl.empty()) {
-					     host_.SetStreamTarget(target.serverUrl, target.streamKey);
-					     streamKeySet_ = true;
-				     }
-				     startRequestedByPlugin_ = true;
-				     host_.StartStreaming();
-				     // OBS refuses some starts right away (OnStreamStartFailed has
-				     // run by now): nothing is streaming.
-				     if (!startRequestedByPlugin_ && liveSource_ == LiveSource::None) {
-					     FinishStart({}, std::move(done), true);
-					     return;
-				     }
-				     FinishStart({}, std::move(done));
-			     });
+			backendLiveOpen_ = true;
+			backendLiveId_ = target.liveId;
+			// The room has the cover now: the next streaming/info shows it.
+			if (!start.coverUrl.empty())
+				serverCoverUrl_ = start.coverUrl;
+			if (!target.liveId.empty())
+				store_.SaveOpenLiveId(target.liveId);
+			Log(target.liveId.empty() ? LogLevel::Warning : LogLevel::Info,
+			    "live opened on the backend, live_id '" + target.liveId + "'");
+			// The mock backend returns no target: OBS keeps its configured
+			// server, so local testing streams where it always did.
+			if (!target.serverUrl.empty()) {
+				host_.SetStreamTarget(target.serverUrl, target.streamKey);
+				streamKeySet_ = true;
+			}
+			startRequestedByPlugin_ = true;
+			host_.StartStreaming();
+			// OBS refuses some starts right away (OnStreamStartFailed has
+			// run by now): nothing is streaming.
+			if (!startRequestedByPlugin_ && liveSource_ == LiveSource::None) {
+				FinishStart({}, std::move(done), true);
+				return;
+			}
+			FinishStart({}, std::move(done));
+		});
 }
 
 void PluginController::FinishStart(ApiError error, std::function<void(StartLiveResult)> done, bool obsStartFailed)
@@ -592,16 +769,26 @@ void PluginController::EndLive()
 	host_.StopStreaming();
 }
 
-core::Scenario PluginController::CurrentScenario() const
+core::Scenario PluginController::ChosenScenario() const
 {
-	return core::MatchScenario(host_.ActiveStreamState(), orientation_).value_or(settings_.scenario);
+	return retryLive_ ? retryLive_->settings.scenario : settings_.scenario;
 }
 
 bool PluginController::ApplyRecommendedSettings(core::Scenario scenario)
 {
 	settings_.scenario = scenario;
+	const bool applied = ApplySpecFor(scenario);
 	store_.Save(settings_);
-	return host_.ApplySpec(core::GetStreamSpec(scenario, orientation_));
+	return applied;
+}
+
+bool PluginController::ApplySpecFor(core::Scenario scenario)
+{
+	if (!host_.ApplySpec(core::GetStreamSpec(scenario, orientation_)))
+		return false;
+	settings_.appliedScenario = scenario;
+	settings_.appliedOrientation = orientation_;
+	return true;
 }
 
 bool PluginController::ApplySettingsAndStart(core::Scenario scenario, std::function<void(StartLiveResult)> done)
@@ -634,7 +821,9 @@ std::vector<core::Violation> PluginController::OnStreamingStarted()
 
 	if (loggedIn_ && byPlugin) {
 		const core::StreamState active = host_.ActiveStreamState();
-		std::vector<core::Violation> violations = core::Validate(active, orientation_);
+		std::vector<core::Violation> violations = core::Validate(
+			active, orientation_,
+			lastLiveRequest_ ? std::optional(lastLiveRequest_->settings.scenario) : std::nullopt);
 		if (!violations.empty()) {
 			Log(LogLevel::Warning, "pre-stream check stopped the stream (" + OrientationName() +
 						       "; encoder: " + core::DescribeStreamState(active) +
@@ -778,13 +967,17 @@ void PluginController::CheckSavedLogin()
 		RecoverUnclosedLive(); // checks the login with the same call
 		return;
 	}
-	api_->FetchStreamingInfo(token_, [this](ApiError error, StreamingInfo) {
-		if (HandleSessionError(error))
-			return;
-		if (!error.ok())
-			Log(LogLevel::Warning,
-			    "could not check the saved login: ret_code '" + error.code + "', " + error.message);
-	});
+	CallWithToken<StreamingInfo>(
+		[this](const std::string &token, std::function<void(ApiError, StreamingInfo)> answered) {
+			api_->FetchStreamingInfo(token, std::move(answered));
+		},
+		[this](ApiError error, StreamingInfo) {
+			if (HandleSessionError(error))
+				return;
+			if (!error.ok())
+				Log(LogLevel::Warning,
+				    "could not check the saved login: ret_code '" + error.code + "', " + error.message);
+		});
 }
 
 void PluginController::RecoverUnclosedLive()
@@ -793,29 +986,35 @@ void PluginController::RecoverUnclosedLive()
 	if (stored.empty() || !loggedIn_ || backendLiveOpen_ || startingLive_ || liveSource_ != LiveSource::None)
 		return;
 
-	api_->FetchStreamingInfo(token_, [this, stored](ApiError error, StreamingInfo info) {
-		if (HandleSessionError(error))
-			return; // kept: tried again after the next login
-		if (!error.ok()) {
-			Log(LogLevel::Warning, "could not check live_id '" + stored + "' left open: ret_code '" +
-						       error.code + "', " + error.message);
-			return;
-		}
-		// streaming/start answers a repeated start with the open live, so a
-		// live started meanwhile may be this one: it is ours again.
-		if (backendLiveOpen_ || startingLive_)
-			return;
-		if (!info.live || info.platform != StreamingInfo::Platform::Plugin || info.liveId != stored) {
-			Log(LogLevel::Info, "live_id '" + stored + "' from the last OBS session is closed already");
-			store_.SaveOpenLiveId({});
-			return;
-		}
-		Log(LogLevel::Info, "closing live_id '" + stored + "', left open by the last OBS session");
-		api_->CloseStreaming(token_, stored, [this, stored](ApiError closeError) {
-			FinishClose(stored, closeError);
-			HandleSessionError(closeError);
+	CallWithToken<StreamingInfo>(
+		[this](const std::string &token, std::function<void(ApiError, StreamingInfo)> answered) {
+			api_->FetchStreamingInfo(token, std::move(answered));
+		},
+		[this, stored](ApiError error, StreamingInfo info) {
+			if (HandleSessionError(error))
+				return; // kept: tried again after the next login
+			if (!error.ok()) {
+				Log(LogLevel::Warning, "could not check live_id '" + stored +
+							       "' left open: ret_code '" + error.code + "', " +
+							       error.message);
+				return;
+			}
+			// streaming/start answers a repeated start with the open live, so a
+			// live started meanwhile may be this one: it is ours again.
+			if (backendLiveOpen_ || startingLive_)
+				return;
+			if (!info.live || info.platform != StreamingInfo::Platform::Plugin || info.liveId != stored) {
+				Log(LogLevel::Info,
+				    "live_id '" + stored + "' from the last OBS session is closed already");
+				store_.SaveOpenLiveId({});
+				return;
+			}
+			Log(LogLevel::Info, "closing live_id '" + stored + "', left open by the last OBS session");
+			api_->CloseStreaming(token_, stored, [this, stored](ApiError closeError) {
+				FinishClose(stored, closeError);
+				HandleSessionError(closeError);
+			});
 		});
-	});
 }
 
 void PluginController::SetUpdateFeed(UpdateFeed *feed, std::string currentVersion)

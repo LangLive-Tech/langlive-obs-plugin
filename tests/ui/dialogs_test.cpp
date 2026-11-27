@@ -406,7 +406,7 @@ TEST_CASE_FIXTURE(ControllerFixture, "login: the QR code logs in once the app co
 	// until the app confirms.
 	api.qrStates = {{{}, {QrLoginState::Status::Scanned, {}, {}}},
 			{{}, {QrLoginState::Status::Waiting, {}, {}}},
-			{{}, {QrLoginState::Status::LoggedIn, "qr-login-token", "QR Streamer"}}};
+			{{}, {QrLoginState::Status::LoggedIn, "qr-login-token", {}, "QR Streamer"}}};
 	controller.SetApi(&api);
 	ui::LoginDialog dialog(controller, nullptr);
 	dialog.show();
@@ -467,7 +467,7 @@ TEST_CASE_FIXTURE(ControllerFixture, "login: the QR code is checked only while i
 
 // --- Pre-stream check ------------------------------------------------------------
 
-TEST_CASE_FIXTURE(ControllerFixture, "preflight: lists every problem; scenario choice only for a wrong resolution")
+TEST_CASE_FIXTURE(ControllerFixture, "preflight: lists every problem; never asks for a scenario")
 {
 	SUBCASE("resolution is right")
 	{
@@ -475,12 +475,14 @@ TEST_CASE_FIXTURE(ControllerFixture, "preflight: lists every problem; scenario c
 			controller, {Violation::UnsupportedVideoCodec, Violation::KeyframeIntervalZero}, nullptr);
 		CHECK(dialog.findChildren<QLabel *>(QStringLiteral("violation")).size() == 2);
 		CHECK(dialog.findChildren<QRadioButton *>().isEmpty());
+		CHECK(AllText(dialog).contains(Text("Preflight.Hint")));
 	}
 	SUBCASE("resolution is wrong")
 	{
 		ui::PreflightDialog dialog(controller, {Violation::LandscapeResolutionMismatch}, nullptr);
 		CHECK(dialog.findChildren<QLabel *>(QStringLiteral("violation")).size() == 1);
-		CHECK(dialog.findChildren<QRadioButton *>(QStringLiteral("scenarioCard")).size() == 2);
+		CHECK(dialog.findChildren<QRadioButton *>().isEmpty());
+		CHECK(AllText(dialog).contains(Text("Preflight.Hint")));
 	}
 }
 
@@ -491,6 +493,7 @@ TEST_CASE_FIXTURE(ControllerFixture, "preflight: Apply and go live applies the c
 	GoLiveRequest request;
 	request.settings.title = "Tonight";
 	request.channelId = "mock-channel-1";
+	request.settings.scenario = core::Scenario::HighQuality;
 	REQUIRE(testing::StartLive(controller, request).started());
 	host.state.outputWidth = 1000;
 	REQUIRE_FALSE(controller.OnStreamingStarted().empty());
@@ -498,9 +501,6 @@ TEST_CASE_FIXTURE(ControllerFixture, "preflight: Apply and go live applies the c
 
 	ui::PreflightDialog dialog(controller, {Violation::LandscapeResolutionMismatch}, nullptr);
 	dialog.show();
-	for (QRadioButton *card : dialog.findChildren<QRadioButton *>(QStringLiteral("scenarioCard")))
-		if (card->text() == Text("Scenario.HighQuality"))
-			card->setChecked(true);
 
 	FindButton(dialog, Text("Preflight.ApplyAndStart"))->click();
 	REQUIRE(host.appliedSpec.has_value());

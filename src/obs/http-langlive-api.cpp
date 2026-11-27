@@ -33,6 +33,7 @@ constexpr const char *kStreamingSettingPath = "/v6/obs_plugin/streaming/setting"
 constexpr const char *kStreamingStartPath = "/v6/obs_plugin/streaming/start";
 constexpr const char *kStreamingClosePath = "/v6/obs_plugin/streaming/close";
 constexpr const char *kLogoutPath = "/v6/obs_plugin/logout";
+constexpr const char *kTokenRefreshPath = "/v6/obs_plugin/token/refresh";
 constexpr const char *kUploadImagePath = "/v6/obs_plugin/upload/image";
 // Documented as POST, but the backend answers 405 to POST: GET.
 constexpr const char *kQrCreatePath = "/v6/obs_plugin/qrcode/create";
@@ -57,10 +58,12 @@ HttpRequest MakeRequest(const char *method, std::string url, const std::string &
 
 } // namespace
 
-HttpLangLiveApi::HttpLangLiveApi(std::string baseUrl, std::string userAgent, std::string locale)
+HttpLangLiveApi::HttpLangLiveApi(std::string baseUrl, std::string userAgent, std::string locale,
+				 std::vector<std::pair<std::string, std::string>> clientHeaders)
 	: baseUrl_(std::move(baseUrl)),
 	  userAgent_(std::move(userAgent)),
 	  locale_(std::move(locale)),
+	  clientHeaders_(std::move(clientHeaders)),
 	  http_(std::make_unique<CurlHttp>())
 {
 	while (!baseUrl_.empty() && baseUrl_.back() == '/')
@@ -85,6 +88,8 @@ std::optional<HttpRequest> HttpLangLiveApi::BuildRequest(const char *path, const
 		request.headers.push_back("X-Authorization-Token: " + token);
 	if (!locale_.empty())
 		request.headers.push_back("X-LOCAL: " + locale_);
+	for (const auto &[name, value] : clientHeaders_)
+		request.headers.push_back(name + ": " + value);
 	if (body)
 		request.body = QJsonDocument(*body).toJson(QJsonDocument::Compact).toStdString();
 	return request;
@@ -137,18 +142,30 @@ void HttpLangLiveApi::SendSmsCode(const std::string &cellphone, std::function<vo
 }
 
 void HttpLangLiveApi::LoginWithSmsCode(const std::string &cellphone, const std::string &code,
-				       std::function<void(ApiError, std::string, std::string)> done)
+				       std::function<void(ApiError, LoginTokens, std::string)> done)
 {
 	const QJsonObject body{{QStringLiteral("cellphone"), QString::fromStdString(cellphone)},
 			       {QStringLiteral("token"), QString::fromStdString(code)}};
 	Call(kSmsLoginPath, {}, &body, [done = std::move(done)](ApiError result, QJsonObject data) {
-		std::string token;
+		LoginTokens tokens;
 		std::string nickname;
 		if (result.ok() &&
-		    !api_json::ParseLogin(data, QString::fromStdString(result.message), &token, &nickname))
+		    !api_json::ParseLogin(data, QString::fromStdString(result.message), &tokens, &nickname))
 			result =
 				Failure(ApiError::Kind::InvalidResponse, QStringLiteral("login response has no token"));
-		done(result, token, nickname);
+		done(result, tokens, nickname);
+	});
+}
+
+void HttpLangLiveApi::RefreshLogin(const std::string &refreshToken, std::function<void(ApiError, LoginTokens)> done)
+{
+	const QJsonObject body{{QStringLiteral("refresh_token"), QString::fromStdString(refreshToken)}};
+	Call(kTokenRefreshPath, {}, &body, [done = std::move(done)](ApiError result, QJsonObject data) {
+		LoginTokens tokens;
+		if (result.ok() && !api_json::ParseLoginTokens(data, &tokens))
+			result = Failure(ApiError::Kind::InvalidResponse,
+					 QStringLiteral("refresh response has no token"));
+		done(result, tokens);
 	});
 }
 

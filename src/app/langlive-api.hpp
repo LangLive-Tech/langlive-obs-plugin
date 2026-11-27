@@ -102,6 +102,15 @@ struct CoverUpload {
 	std::vector<std::pair<std::string, std::string>> headers;
 };
 
+// What a login (sms/login, qrcode/verify) or a refresh (token/refresh)
+// issues: the token that authorizes the calls below, valid 7 days, and the
+// refresh token that replaces both (see RefreshLogin). Older backends send
+// no refresh token: such a login lasts until the token expires.
+struct LoginTokens {
+	std::string token;        // authorization_token
+	std::string refreshToken; // refresh_token, empty if none
+};
+
 // GET qrcode/create: a login QR code, valid 300 seconds. `uuid` and `token`
 // identify it for qrcode/verify; this token is not a login.
 struct QrLoginCode {
@@ -120,7 +129,8 @@ struct QrLoginState {
 	};
 	Status status = Status::Waiting;
 	std::string token;
-	std::string nickname; // LoggedIn
+	std::string refreshToken; // LoggedIn: refresh_token, empty if none
+	std::string nickname;     // LoggedIn
 };
 
 // Callbacks run on the main thread, possibly before the call returns (the
@@ -132,10 +142,18 @@ public:
 	// POST sms/send_code
 	virtual void SendSmsCode(const std::string &cellphone, std::function<void(ApiError)> done) = 0;
 
-	// POST sms/login. On success, `token` authorizes the calls below and
+	// POST sms/login. On success, `tokens` authorize the calls below and
 	// `nickname` is the account's name.
 	virtual void LoginWithSmsCode(const std::string &cellphone, const std::string &code,
-				      std::function<void(ApiError, std::string token, std::string nickname)> done) = 0;
+				      std::function<void(ApiError, LoginTokens tokens, std::string nickname)> done) = 0;
+
+	// POST token/refresh, without a token: a new token and refresh token for
+	// the login `refreshToken` belongs to. Allowed within 9 days of the
+	// token's issue, 3 times per login. The backend revokes the old token
+	// and refresh token at once; using that refresh token again ends every
+	// token of the login. 99303 when refused, 99302 when the account may no
+	// longer stream from OBS.
+	virtual void RefreshLogin(const std::string &refreshToken, std::function<void(ApiError, LoginTokens)> done) = 0;
 
 	// GET streaming/info
 	virtual void FetchStreamingInfo(const std::string &token,

@@ -1,7 +1,7 @@
 # UI tests: the plugin's Qt dialogs, run without OBS. They need Qt 6 and the
-# libobs headers (only obs_module_text / obs_module_file are used, and
-# obs_stubs.cpp provides them). On macOS both come from the .deps folder the
-# plugin's first configure downloads:
+# libobs headers (only obs_module_text / obs_module_file /
+# obs_get_version_string are used, and obs_stubs.cpp provides them). On macOS
+# both come from the .deps folder the plugin's first configure downloads:
 #
 #   cmake -S tests/ui -B build_ui_tests -G Ninja
 #   cmake --build build_ui_tests
@@ -52,11 +52,15 @@ target_sources(
     dialogs_test.cpp
     go_live_dialog_test.cpp
     screenshots.cpp
+    client_info_test.cpp
     langlive_api_json_test.cpp
     qa_override_test.cpp
     start_failure_watcher_test.cpp
     secure_store_test.cpp
+    login_secret_test.cpp
+    ${_src}/obs/client-info.cpp
     ${_src}/obs/qa-override.cpp
+    ${_src}/obs/login-secret.cpp
     ${_src}/obs/start-failure-watcher.cpp
     ${_src}/app/langlive-api.cpp
     ${_src}/app/mock-langlive-api.cpp

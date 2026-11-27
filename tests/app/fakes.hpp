@@ -3,6 +3,7 @@
 #include "app/plugin-controller.hpp"
 #include "app/ports.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <optional>
 #include <utility>
@@ -188,7 +189,34 @@ public:
 	ApiError loginError;
 	ApiError streamingError; // for every call that needs the token
 	std::string token = "fake-token";
+	// The login's refresh token; empty like a backend without token/refresh.
+	std::string refreshToken;
 	std::string nickname = "Streamer";
+
+	// token/refresh. A success issues "refreshed-token-N" / "refreshed-refresh-N"
+	// and, like the backend, revokes the token it replaces: calls with a
+	// token in `revokedTokens` answer 99303.
+	ApiError refreshError;
+	int refreshCount = 0;
+	std::string lastRefreshToken;
+	std::vector<std::string> revokedTokens;
+	std::string currentToken; // the token issued last (login or refresh)
+	// While set, token/refresh answers only when the test calls AnswerHeldRefresh.
+	bool holdRefresh = false;
+	std::vector<std::function<void()>> heldRefresh;
+	void AnswerHeldRefresh()
+	{
+		auto held = std::move(heldRefresh);
+		heldRefresh.clear();
+		for (auto &answer : held)
+			answer();
+	}
+	ApiError ErrorFor(const std::string &t) const
+	{
+		if (std::find(revokedTokens.begin(), revokedTokens.end(), t) != revokedTokens.end())
+			return {ApiError::Kind::SessionExpired, "99303", "revoked"};
+		return streamingError;
+	}
 	StreamingInfo info = LandscapeInfo(); // matches ValidState of a landscape spec
 	StreamTarget target{"rtmp://ingest.example.com/live", "fake-key", "live-1"};
 	std::string lastCloseLiveId;
@@ -207,11 +235,34 @@ public:
 		done(sendCodeError);
 	}
 	void LoginWithSmsCode(const std::string &cellphone, const std::string &,
-			      std::function<void(ApiError, std::string, std::string)> done) override
+			      std::function<void(ApiError, LoginTokens, std::string)> done) override
 	{
 		calls.push_back("login");
 		lastCellphone = cellphone;
-		done(loginError, loginError.ok() ? token : "", loginError.ok() ? nickname : "");
+		if (loginError.ok())
+			currentToken = token;
+		done(loginError, loginError.ok() ? LoginTokens{token, refreshToken} : LoginTokens{},
+		     loginError.ok() ? nickname : "");
+	}
+	void RefreshLogin(const std::string &r, std::function<void(ApiError, LoginTokens)> done) override
+	{
+		calls.push_back("refresh");
+		lastRefreshToken = r;
+		auto answer = [this, done]() {
+			if (!refreshError.ok()) {
+				done(refreshError, {});
+				return;
+			}
+			++refreshCount;
+			revokedTokens.push_back(currentToken);
+			currentToken = "refreshed-token-" + std::to_string(refreshCount);
+			done({}, {currentToken, "refreshed-refresh-" + std::to_string(refreshCount)});
+		};
+		if (holdRefresh) {
+			heldRefresh.push_back(answer);
+			return;
+		}
+		answer();
 	}
 	// While set, streaming/info answers only when the test calls
 	// AnswerHeldInfo, with what is set then: for replies that overlap.
@@ -229,10 +280,10 @@ public:
 		calls.push_back("info");
 		lastToken = t;
 		if (holdInfo) {
-			heldInfo.push_back([this, done]() { done(streamingError, info); });
+			heldInfo.push_back([this, t, done]() { done(ErrorFor(t), info); });
 			return;
 		}
-		done(streamingError, info);
+		done(ErrorFor(t), info);
 	}
 	void SaveStreamingSettings(const std::string &t, const StreamingSettings &settings,
 				   std::function<void(ApiError)> done) override
@@ -240,7 +291,7 @@ public:
 		calls.push_back("setting");
 		lastToken = t;
 		lastSettings = settings;
-		done(streamingError);
+		done(ErrorFor(t));
 	}
 	ApiError coverUploadError; // upload/image
 	ApiError putError;         // the PUT to S3
@@ -252,7 +303,8 @@ public:
 		calls.push_back("cover_upload_url");
 		lastToken = t;
 		lastUploadFilename = filename;
-		done(streamingError.ok() ? coverUploadError : streamingError,
+		const ApiError error = ErrorFor(t);
+		done(error.ok() ? coverUploadError : error,
 		     {"https://upload.example.com/c.jpg?sig", coverImageUrl, {{"Content-Type", "image/jpeg"}}});
 	}
 	// The bytes DownloadImage answers (e.g. a PNG a UI test made).
@@ -277,7 +329,8 @@ public:
 		calls.push_back("start");
 		lastToken = t;
 		lastStart = request;
-		done(streamingError.ok() ? startError : streamingError, target);
+		const ApiError error = ErrorFor(t);
+		done(error.ok() ? startError : error, target);
 	}
 	void CloseStreaming(const std::string &t, const std::string &liveId,
 			    std::function<void(ApiError)> done) override
@@ -285,7 +338,7 @@ public:
 		calls.push_back("close");
 		lastToken = t;
 		lastCloseLiveId = liveId;
-		done(closeError.ok() ? streamingError : closeError);
+		done(closeError.ok() ? ErrorFor(t) : closeError);
 	}
 	// qrcode/create, and the answers to qrcode/verify in order (the last
 	// one repeats).

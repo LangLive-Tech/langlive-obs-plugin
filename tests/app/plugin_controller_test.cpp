@@ -135,7 +135,7 @@ QrLoginUpdate CheckQr(PluginController &controller)
 
 QrLoginState QrState(QrLoginState::Status status, std::string token = {}, std::string nickname = {})
 {
-	return {status, std::move(token), std::move(nickname)};
+	return {status, std::move(token), {}, std::move(nickname)};
 }
 
 } // namespace
@@ -632,19 +632,6 @@ TEST_CASE_FIXTURE(Fixture, "apply reports failure from OBS")
 {
 	host.applySucceeds = false;
 	CHECK_FALSE(controller.ApplyRecommendedSettings(Scenario::General));
-}
-
-TEST_CASE_FIXTURE(Fixture, "CurrentScenario follows the output resolution")
-{
-	host.state = ValidState(core::GetStreamSpec(Scenario::HighQuality, Orientation::Landscape));
-	CHECK(controller.CurrentScenario() == Scenario::HighQuality);
-
-	SUBCASE("falls back to the saved scenario when the resolution matches none")
-	{
-		host.state.outputWidth = 2560;
-		host.state.outputHeight = 1440;
-		CHECK(controller.CurrentScenario() == Scenario::General);
-	}
 }
 
 // --- Updates -------------------------------------------------------------------
@@ -1360,7 +1347,9 @@ TEST_CASE_FIXTURE(BackendFixture, "a stream started from OBS with a website key 
 
 TEST_CASE_FIXTURE(BackendFixture, "settings that fail the check stop go-live before the backend")
 {
-	host.state.videoCodec = "hevc";
+	REQUIRE(controller.ApplyRecommendedSettings(Scenario::General));
+	host.state.videoCodec = "hevc"; // changed in OBS since
+	host.appliedSpec.reset();
 	host.state.audioCodec = "opus";
 	const StartLiveResult result = testing::StartLive(controller, CompleteRequest());
 	CHECK_FALSE(result.started());
@@ -1371,10 +1360,125 @@ TEST_CASE_FIXTURE(BackendFixture, "settings that fail the check stop go-live bef
 	CHECK_FALSE(controller.IsStartingLive());
 }
 
+TEST_CASE_FIXTURE(BackendFixture, "a scenario not applied yet is applied by Start Live without the check dialog")
+{
+	// Valid as high quality; the form says general, which the plugin never applied.
+	host.state = ValidState(core::GetStreamSpec(Scenario::HighQuality, Orientation::Landscape));
+	host.state.videoCodec = "hevc";
+	GoLiveRequest request = CompleteRequest();
+	request.settings.scenario = Scenario::General;
+
+	CHECK(testing::StartLive(controller, request).started());
+	CHECK(host.state.outputWidth == 1280);
+	CHECK(host.state.outputHeight == 720);
+	CHECK(host.state.fps == 25);
+	CHECK(host.state.bitrateKbps == 3000);
+	CHECK(host.state.videoCodec == "h264");
+	CHECK(api.calls == std::vector<std::string>{"info", "setting", "start"});
+	CHECK(store.stored.appliedScenario == Scenario::General);
+}
+
+TEST_CASE_FIXTURE(BackendFixture, "switching the scenario in the form applies it on Start Live")
+{
+	REQUIRE(controller.ApplyRecommendedSettings(Scenario::General));
+	GoLiveRequest request = CompleteRequest();
+	request.settings.scenario = Scenario::HighQuality;
+
+	CHECK(testing::StartLive(controller, request).started());
+	CHECK(host.state.outputWidth == 1920);
+	CHECK(host.state.bitrateKbps == 6000);
+	CHECK(store.stored.appliedScenario == Scenario::HighQuality);
+}
+
+TEST_CASE_FIXTURE(BackendFixture, "Start Live applies for the account orientation")
+{
+	api.info.orientation = Orientation::Portrait;
+	GoLiveRequest request = CompleteRequest();
+	request.settings.scenario = Scenario::HighQuality;
+
+	CHECK(testing::StartLive(controller, request).started());
+	REQUIRE(host.appliedSpec.has_value());
+	CHECK(host.appliedSpec->width == 1080);
+	CHECK(host.appliedSpec->height == 1920);
+	CHECK(store.stored.appliedOrientation == Orientation::Portrait);
+}
+
+TEST_CASE_FIXTURE(BackendFixture, "the applied scenario changed to the other one in OBS stops go-live")
+{
+	REQUIRE(controller.ApplyRecommendedSettings(Scenario::General));
+	// The streamer sets 1080p at 6000 kbps in OBS: valid as high quality only.
+	host.state = ValidState(core::GetStreamSpec(Scenario::HighQuality, Orientation::Landscape));
+	host.appliedSpec.reset();
+	GoLiveRequest request = CompleteRequest();
+	request.settings.scenario = Scenario::General;
+
+	const StartLiveResult result = testing::StartLive(controller, request);
+	CHECK_FALSE(result.started());
+	CHECK(result.violations == std::vector<Violation>{Violation::LandscapeResolutionMismatch});
+	CHECK_FALSE(host.appliedSpec.has_value()); // nothing changed before the streamer agrees
+	CHECK(api.calls == std::vector<std::string>{"info"});
+	CHECK(controller.ChosenScenario() == Scenario::General);
+
+	std::optional<StartLiveResult> retried;
+	REQUIRE(controller.ApplySettingsAndStart(controller.ChosenScenario(), [&](StartLiveResult r) { retried = r; }));
+	REQUIRE(retried.has_value());
+	CHECK(retried->started());
+	CHECK(host.state.outputWidth == 1280);
+	CHECK(host.state.outputHeight == 720);
+	CHECK(host.state.bitrateKbps == 3000);
+	CHECK(controller.OnStreamingStarted().empty());
+}
+
+TEST_CASE_FIXTURE(BackendFixture, "a frame rate raised in OBS after applying stops go-live")
+{
+	SUBCASE("general")
+	{
+		REQUIRE(controller.ApplyRecommendedSettings(Scenario::General));
+		host.state.fps = 60; // changed in OBS since
+		host.appliedSpec.reset();
+		const StartLiveResult result = testing::StartLive(controller, CompleteRequest());
+		CHECK(result.violations == std::vector<Violation>{Violation::FpsTooHigh720p});
+	}
+	SUBCASE("high quality")
+	{
+		REQUIRE(controller.ApplyRecommendedSettings(Scenario::HighQuality));
+		host.state.fps = 60;
+		host.appliedSpec.reset();
+		GoLiveRequest request = CompleteRequest();
+		request.settings.scenario = Scenario::HighQuality;
+		const StartLiveResult result = testing::StartLive(controller, request);
+		CHECK(result.violations == std::vector<Violation>{Violation::FpsTooHigh1080p});
+	}
+	CHECK_FALSE(host.appliedSpec.has_value()); // not applied without asking
+	CHECK(api.calls == std::vector<std::string>{"info"});
+	CHECK(host.startCount == 0);
+
+	std::optional<StartLiveResult> retried;
+	REQUIRE(controller.ApplySettingsAndStart(controller.ChosenScenario(), [&](StartLiveResult r) { retried = r; }));
+	REQUIRE(retried.has_value());
+	CHECK(retried->started());
+	CHECK(host.state.fps <= 30);
+}
+
+TEST_CASE_FIXTURE(BackendFixture, "settings changed in OBS within the spec go live unchanged")
+{
+	REQUIRE(controller.ApplyRecommendedSettings(Scenario::HighQuality));
+	host.appliedSpec.reset();
+	host.state.bitrateKbps = 4500; // below the spec: the streamer's choice
+	GoLiveRequest request = CompleteRequest();
+	request.settings.scenario = Scenario::HighQuality;
+
+	CHECK(testing::StartLive(controller, request).started());
+	CHECK_FALSE(host.appliedSpec.has_value());
+	CHECK(host.state.bitrateKbps == 4500);
+	CHECK(controller.OnStreamingStarted().empty());
+}
+
 TEST_CASE_FIXTURE(BackendFixture, "a canvas of another aspect ratio goes live; applying never changes it")
 {
 	host.state.canvasWidth = 1440; // 4:3 on a landscape account: the streamer's choice
 	host.state.canvasHeight = 1080;
+	REQUIRE(controller.ApplyRecommendedSettings(Scenario::General));
 	host.state.videoCodec = "hevc";
 	const StartLiveResult result = testing::StartLive(controller, CompleteRequest());
 	CHECK(result.violations == std::vector<Violation>{Violation::UnsupportedVideoCodec});
@@ -1390,6 +1494,7 @@ TEST_CASE_FIXTURE(BackendFixture, "a canvas of another aspect ratio goes live; a
 
 TEST_CASE_FIXTURE(BackendFixture, "apply and go live switches to H.264 / AAC and starts the same live")
 {
+	REQUIRE(controller.ApplyRecommendedSettings(Scenario::General));
 	host.state.videoCodec = "av1";
 	GoLiveRequest request = CompleteRequest();
 	request.mainEventId = "12";
@@ -1414,6 +1519,7 @@ TEST_CASE_FIXTURE(BackendFixture, "apply and go live switches to H.264 / AAC and
 
 TEST_CASE_FIXTURE(BackendFixture, "apply and go live does not start when OBS refuses the settings")
 {
+	REQUIRE(controller.ApplyRecommendedSettings(Scenario::General));
 	host.state.videoCodec = "hevc";
 	REQUIRE_FALSE(testing::StartLive(controller, CompleteRequest()).violations.empty());
 	host.applySucceeds = false;
@@ -1814,4 +1920,272 @@ TEST_CASE_FIXTURE(BackendFixture, "quitting OBS with an expired login keeps the 
 	controller.OnExit();
 	CHECK(api.calls.back() == "close_now");
 	CHECK(store.openLiveId == "live-1");
+}
+
+// --- Refreshing the login (docs/TOKEN-REFRESH.md) ------------------------
+
+namespace {
+
+constexpr long long kDay = 24 * 60 * 60;
+
+// A login with a refresh token, made at `now`.
+struct RefreshFixture : Fixture {
+	FakeLangLiveApi api;
+	long long now = 1764201600;
+	std::vector<ApiError::Kind> lost;
+
+	RefreshFixture()
+	{
+		api.refreshToken = "refresh-0";
+		controller.SetClock([this]() { return now; });
+		controller.SetApi(&api);
+		controller.SetLoginLostCallback([this](ApiError::Kind reason) { lost.push_back(reason); });
+		LogIn();
+		api.calls.clear();
+	}
+	~RefreshFixture() { controller.SetApi(nullptr); }
+
+	long long Refreshes() const { return std::count(api.calls.begin(), api.calls.end(), "refresh"); }
+};
+
+} // namespace
+
+TEST_CASE_FIXTURE(RefreshFixture, "a login keeps its refresh token and when it got the token")
+{
+	REQUIRE(store.session.has_value());
+	CHECK(store.session->token == "fake-token");
+	CHECK(store.session->refreshToken == "refresh-0");
+	CHECK(store.session->issuedAt == now);
+
+	// Restored by the next OBS session: 5 days later Go Live refreshes it.
+	controller.SetApi(nullptr);
+	PluginController restarted{host, store};
+	restarted.SetApi(&api);
+	restarted.SetClock([this]() { return now + 5 * kDay; });
+	REQUIRE(testing::StartLive(restarted, CompleteRequest()).started());
+	CHECK(api.lastRefreshToken == "refresh-0");
+	restarted.SetApi(nullptr);
+}
+
+TEST_CASE_FIXTURE(Fixture, "a QR code login keeps its refresh token too")
+{
+	FakeLangLiveApi api;
+	controller.SetApi(&api);
+	QrLoginState loggedIn = QrState(QrLoginState::Status::LoggedIn, "qr-token", "Streamer");
+	loggedIn.refreshToken = "qr-refresh";
+	api.qrStates = {{{}, loggedIn}};
+	controller.StartQrLogin([](QrLoginUpdate) {});
+	controller.CheckQrLogin([](QrLoginUpdate) {});
+	REQUIRE(store.session.has_value());
+	CHECK(store.session->refreshToken == "qr-refresh");
+	controller.SetApi(nullptr);
+}
+
+TEST_CASE_FIXTURE(RefreshFixture, "Go Live refreshes a token 5 days old first, a younger one not")
+{
+	SUBCASE("under 5 days: no refresh")
+	{
+		now += 5 * kDay - 1;
+		REQUIRE(testing::StartLive(controller, CompleteRequest()).started());
+		CHECK(Refreshes() == 0);
+		CHECK(api.lastToken == "fake-token");
+	}
+	SUBCASE("5 days: refreshed, then live with the new token")
+	{
+		now += 5 * kDay;
+		REQUIRE(testing::StartLive(controller, CompleteRequest()).started());
+		REQUIRE_FALSE(api.calls.empty());
+		CHECK(api.calls.front() == "refresh");
+		CHECK(Refreshes() == 1);
+		CHECK(api.lastRefreshToken == "refresh-0");
+		CHECK(api.lastToken == "refreshed-token-1");
+		REQUIRE(store.session.has_value());
+		CHECK(store.session->token == "refreshed-token-1");
+		CHECK(store.session->refreshToken == "refreshed-refresh-1");
+		CHECK(store.session->issuedAt == now);
+
+		// The new token is young: the next Go Live does not refresh.
+		controller.OnStreamingStarted();
+		controller.EndLive();
+		controller.OnStreamingStopped();
+		api.calls.clear();
+		REQUIRE(testing::StartLive(controller, CompleteRequest()).started());
+		CHECK(Refreshes() == 0);
+	}
+	SUBCASE("refused (99303): logged out, no live")
+	{
+		now += 6 * kDay;
+		api.refreshError = {ApiError::Kind::SessionExpired, "99303", "refused"};
+		const StartLiveResult result = testing::StartLive(controller, CompleteRequest());
+		CHECK(result.error.kind == ApiError::Kind::SessionExpired);
+		CHECK(api.calls == std::vector<std::string>{"refresh"});
+		CHECK_FALSE(controller.IsLoggedIn());
+		CHECK_FALSE(controller.IsStartingLive());
+		CHECK(lost == std::vector<ApiError::Kind>{ApiError::Kind::SessionExpired});
+		CHECK(host.startCount == 0);
+	}
+	SUBCASE("no longer allowed to stream from OBS (99302): logged out, no live")
+	{
+		now += 6 * kDay;
+		api.refreshError = {ApiError::Kind::NotEligible, "99302", "not allowed"};
+		const StartLiveResult result = testing::StartLive(controller, CompleteRequest());
+		CHECK(result.error.kind == ApiError::Kind::NotEligible);
+		CHECK_FALSE(controller.IsLoggedIn());
+		CHECK(lost == std::vector<ApiError::Kind>{ApiError::Kind::NotEligible});
+	}
+	SUBCASE("not sent (no network): live with the old token, and tried again next time")
+	{
+		now += 6 * kDay;
+		api.refreshError = {ApiError::Kind::Network, {}, "timeout"};
+		REQUIRE(testing::StartLive(controller, CompleteRequest()).started());
+		CHECK(api.lastToken == "fake-token");
+		CHECK(controller.IsLoggedIn());
+		CHECK(store.session->refreshToken == "refresh-0");
+	}
+}
+
+TEST_CASE_FIXTURE(RefreshFixture, "an expired token (99303) is refreshed once and the call sent again")
+{
+	api.revokedTokens = {"fake-token"}; // expired: the backend refuses it
+
+	SUBCASE("refreshed: the call succeeds with the new token")
+	{
+		controller.CheckSavedLogin();
+		CHECK(api.calls == std::vector<std::string>{"info", "refresh", "info"});
+		CHECK(api.lastToken == "refreshed-token-1");
+		CHECK(controller.IsLoggedIn());
+		CHECK(lost.empty());
+	}
+	SUBCASE("refused: logged out")
+	{
+		api.refreshError = {ApiError::Kind::SessionExpired, "99303", "refused"};
+		ApiError error;
+		controller.LoadGoLiveInfo([&](ApiError e, GoLiveInfo) { error = e; });
+		CHECK(error.kind == ApiError::Kind::SessionExpired);
+		CHECK(api.calls == std::vector<std::string>{"info", "refresh"});
+		CHECK_FALSE(controller.IsLoggedIn());
+		CHECK(lost == std::vector<ApiError::Kind>{ApiError::Kind::SessionExpired});
+	}
+	SUBCASE("not sent (no network): the login is kept, the call reports the network error")
+	{
+		api.refreshError = {ApiError::Kind::Network, {}, "timeout"};
+		ApiError error;
+		controller.LoadGoLiveInfo([&](ApiError e, GoLiveInfo) { error = e; });
+		CHECK(error.kind == ApiError::Kind::Network);
+		CHECK(controller.IsLoggedIn());
+		CHECK(lost.empty());
+	}
+	SUBCASE("the new token refused as well: one refresh only, then logged out")
+	{
+		api.streamingError = {ApiError::Kind::SessionExpired, "99303", "expired"};
+		const SaveSettingsResult result = testing::Save(controller, CompleteRequest());
+		CHECK(result.error.kind == ApiError::Kind::SessionExpired);
+		CHECK(api.calls == std::vector<std::string>{"setting", "refresh", "setting"});
+		CHECK_FALSE(controller.IsLoggedIn());
+		CHECK(lost == std::vector<ApiError::Kind>{ApiError::Kind::SessionExpired});
+	}
+	SUBCASE("cover upload and Go Live too")
+	{
+		ApiError error{ApiError::Kind::Other, {}, "no answer"};
+		controller.UploadCover("cover.jpg", [&](ApiError e, std::string) { error = e; });
+		CHECK(error.ok());
+		CHECK(Refreshes() == 1);
+		api.calls.clear();
+		REQUIRE(testing::StartLive(controller, CompleteRequest()).started());
+		CHECK(Refreshes() == 0);
+		CHECK(api.lastToken == "refreshed-token-1");
+	}
+}
+
+TEST_CASE_FIXTURE(RefreshFixture, "no refresh for 99302, or for a login without a refresh token")
+{
+	SUBCASE("99302")
+	{
+		api.streamingError = {ApiError::Kind::NotEligible, "99302", "not allowed"};
+		controller.CheckSavedLogin();
+		CHECK(api.calls == std::vector<std::string>{"info"});
+		CHECK_FALSE(controller.IsLoggedIn());
+	}
+	SUBCASE("no refresh token (an older backend or version)")
+	{
+		controller.Logout();
+		api.refreshToken.clear();
+		LogIn();
+		api.calls.clear();
+		api.streamingError = {ApiError::Kind::SessionExpired, "99303", "expired"};
+		now += 6 * kDay;
+		const StartLiveResult result = testing::StartLive(controller, CompleteRequest());
+		CHECK(result.error.kind == ApiError::Kind::SessionExpired);
+		CHECK(api.calls == std::vector<std::string>{"info"});
+		CHECK_FALSE(controller.IsLoggedIn());
+	}
+}
+
+TEST_CASE_FIXTURE(RefreshFixture, "no refresh during a plugin live: the live keeps its token")
+{
+	REQUIRE(testing::StartLive(controller, CompleteRequest()).started());
+	REQUIRE(controller.OnStreamingStarted().empty());
+	api.calls.clear();
+
+	api.revokedTokens = {"fake-token"};
+	controller.LoadGoLiveInfo([](ApiError, GoLiveInfo) {});
+	CHECK(api.calls == std::vector<std::string>{"info"});
+	// As without refresh: logged out, the live goes on, closed after the next login.
+	CHECK_FALSE(controller.IsLoggedIn());
+	CHECK(host.stopCount == 0);
+	CHECK(store.openLiveId == "live-1");
+}
+
+TEST_CASE_FIXTURE(RefreshFixture, "calls that need a refresh at once share one")
+{
+	api.revokedTokens = {"fake-token"};
+	api.holdRefresh = true;
+
+	ApiError infoError{ApiError::Kind::Other, {}, "no answer"};
+	ApiError uploadError{ApiError::Kind::Other, {}, "no answer"};
+	controller.LoadGoLiveInfo([&](ApiError e, GoLiveInfo) { infoError = e; });
+	controller.UploadCover("cover.jpg", [&](ApiError e, std::string) { uploadError = e; });
+	CHECK(Refreshes() == 1);
+
+	api.AnswerHeldRefresh();
+	CHECK(Refreshes() == 1);
+	CHECK(api.refreshCount == 1);
+	CHECK(infoError.ok());
+	CHECK(uploadError.ok());
+	CHECK(controller.IsLoggedIn());
+}
+
+TEST_CASE_FIXTURE(RefreshFixture, "a call sent before a refresh is sent again with the new token")
+{
+	// The go-live dialog is still loading when Go Live refreshes the token,
+	// which revokes the one the load carries.
+	api.holdInfo = true;
+	ApiError loadError{ApiError::Kind::Other, {}, "no answer"};
+	controller.LoadGoLiveInfo([&](ApiError e, GoLiveInfo) { loadError = e; });
+	api.holdInfo = false;
+
+	now += 5 * kDay;
+	REQUIRE(testing::StartLive(controller, CompleteRequest()).started());
+	REQUIRE(api.refreshCount == 1);
+	api.calls.clear();
+
+	api.AnswerHeldInfo();
+	CHECK(loadError.ok());
+	CHECK(api.calls == std::vector<std::string>{"info"});
+	CHECK(api.lastToken == "refreshed-token-1");
+	CHECK(api.refreshCount == 1);
+	CHECK(controller.IsLoggedIn());
+	CHECK(lost.empty());
+}
+
+TEST_CASE_FIXTURE(RefreshFixture, "logout forgets the refresh token")
+{
+	controller.Logout();
+	CHECK_FALSE(store.session.has_value());
+	api.calls.clear();
+	api.refreshToken.clear();
+	LogIn();
+	now += 6 * kDay;
+	REQUIRE(testing::StartLive(controller, CompleteRequest()).started());
+	CHECK(Refreshes() == 0);
 }

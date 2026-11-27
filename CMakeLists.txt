@@ -96,6 +96,8 @@ target_sources(
     src/app/plugin-controller.cpp
     src/app/plugin-controller.hpp
     src/app/ports.hpp
+    src/obs/client-info.cpp
+    src/obs/client-info.hpp
     src/obs/curl-http.cpp
     src/obs/curl-http.hpp
     src/obs/diagnostics.cpp
@@ -106,6 +108,8 @@ target_sources(
     src/obs/qa-override.cpp
     src/obs/qa-override.hpp
     src/obs/langlive-api-json.hpp
+    src/obs/login-secret.cpp
+    src/obs/login-secret.hpp
     src/obs/obs-settings-store.cpp
     src/obs/obs-settings-store.hpp
     src/obs/obs-streaming-host.cpp

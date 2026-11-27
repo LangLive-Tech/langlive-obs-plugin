@@ -46,6 +46,12 @@ const char *PLUGIN_VERSION = "0.1.0";
 
 void obs_log(int, const char *, ...) {}
 
+// What the running OBS reports; client_info_test.cpp checks it is passed on.
+const char *obs_get_version_string(void)
+{
+	return "31.1.2-test";
+}
+
 const char *obs_module_text(const char *key)
 {
 	const auto it = Strings().constFind(QByteArray(key));

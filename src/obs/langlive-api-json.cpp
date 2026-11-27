@@ -84,9 +84,16 @@ ApiError ParseEnvelope(const QByteArray &body, QJsonObject *data)
 	return result;
 }
 
-bool ParseLogin(const QJsonObject &data, const QString &retMsg, std::string *token, std::string *nickname)
+bool ParseLoginTokens(const QJsonObject &data, LoginTokens *tokens)
 {
-	*token = Text(data, "authorization_token");
+	tokens->token = Text(data, "authorization_token");
+	tokens->refreshToken = Text(data, "refresh_token");
+	return !tokens->token.empty();
+}
+
+bool ParseLogin(const QJsonObject &data, const QString &retMsg, LoginTokens *tokens, std::string *nickname)
+{
+	const bool hasToken = ParseLoginTokens(data, tokens);
 	// TODO: ask the backend for a nickname field. Until then it is taken
 	// from ret_msg, "[nickname], logged in" in Chinese.
 	*nickname = Text(data, "nickname");
@@ -98,7 +105,7 @@ bool ParseLogin(const QJsonObject &data, const QString &retMsg, std::string *tok
 			name.truncate(suffix);
 		*nickname = name.trimmed().toStdString();
 	}
-	return !token->empty();
+	return hasToken;
 }
 
 ApiError ParseResponse(long httpStatus, const std::string &transportError, const QByteArray &body, QJsonObject *data)
@@ -200,7 +207,12 @@ bool ParseQrLoginState(ApiError *envelope, const QJsonObject &data, QrLoginState
 		state->status = QrLoginState::Status::Expired;
 	} else if (envelope->ok()) {
 		state->status = QrLoginState::Status::LoggedIn;
-		if (!ParseLogin(data, QString::fromStdString(envelope->message), &state->token, &state->nickname)) {
+		LoginTokens tokens;
+		const bool hasToken =
+			ParseLogin(data, QString::fromStdString(envelope->message), &tokens, &state->nickname);
+		state->token = tokens.token;
+		state->refreshToken = tokens.refreshToken;
+		if (!hasToken) {
 			*envelope = {ApiError::Kind::InvalidResponse, envelope->code, "login response has no token"};
 			return false;
 		}

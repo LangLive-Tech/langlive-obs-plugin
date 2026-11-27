@@ -3,6 +3,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 
+#include <obs-module.h>
+#include <plugin-support.h>
+
 namespace langlive::obsplugin::obs {
 
 namespace {
@@ -68,13 +71,20 @@ bool SaveSecret(const std::string &name, const std::string &secret)
 		kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
 	CFDictionarySetValue(update.get(), kSecValueData, data.get());
 	OSStatus status = SecItemUpdate(query.get(), update.get());
-	if (status != errSecItemNotFound)
+	if (status != errSecItemNotFound) {
+		if (status != errSecSuccess)
+			obs_log(LOG_WARNING, "keychain: updating '%s' failed (OSStatus %d)", name.c_str(),
+				static_cast<int>(status));
 		return status == errSecSuccess;
+	}
 
 	CfRef<CFStringRef> label(MakeString(kLabel));
 	CFDictionarySetValue(query.get(), kSecAttrLabel, label.get());
 	CFDictionarySetValue(query.get(), kSecValueData, data.get());
 	status = SecItemAdd(query.get(), nullptr);
+	if (status != errSecSuccess)
+		obs_log(LOG_WARNING, "keychain: adding '%s' failed (OSStatus %d)", name.c_str(),
+			static_cast<int>(status));
 	return status == errSecSuccess;
 }
 
@@ -84,8 +94,11 @@ std::optional<std::string> LoadSecret(const std::string &name)
 	CFDictionarySetValue(query.get(), kSecReturnData, kCFBooleanTrue);
 	CFDictionarySetValue(query.get(), kSecMatchLimit, kSecMatchLimitOne);
 	CfRef<CFTypeRef> result;
-	if (SecItemCopyMatching(query.get(), result.out()) != errSecSuccess || !result.get() ||
-	    CFGetTypeID(result.get()) != CFDataGetTypeID())
+	const OSStatus status = SecItemCopyMatching(query.get(), result.out());
+	if (status != errSecSuccess && status != errSecItemNotFound)
+		obs_log(LOG_WARNING, "keychain: reading '%s' failed (OSStatus %d)", name.c_str(),
+			static_cast<int>(status));
+	if (status != errSecSuccess || !result.get() || CFGetTypeID(result.get()) != CFDataGetTypeID())
 		return std::nullopt;
 	const auto data = static_cast<CFDataRef>(result.get());
 	return std::string(reinterpret_cast<const char *>(CFDataGetBytePtr(data)),
@@ -96,7 +109,11 @@ bool DeleteSecret(const std::string &name)
 {
 	CfRef<CFMutableDictionaryRef> query(MakeQuery(name));
 	const OSStatus status = SecItemDelete(query.get());
-	return status == errSecSuccess || status == errSecItemNotFound;
+	if (status == errSecSuccess || status == errSecItemNotFound)
+		return true;
+	// `security error <OSStatus>` tells what it means.
+	obs_log(LOG_WARNING, "keychain: removing '%s' failed (OSStatus %d)", name.c_str(), static_cast<int>(status));
+	return false;
 }
 
 } // namespace langlive::obsplugin::obs

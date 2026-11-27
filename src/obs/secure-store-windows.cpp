@@ -3,6 +3,9 @@
 #include <windows.h>
 #include <wincred.h>
 
+#include <obs-module.h>
+#include <plugin-support.h>
+
 #include <vector>
 
 namespace langlive::obsplugin::obs {
@@ -48,15 +51,23 @@ bool SaveSecret(const std::string &name, const std::string &secret)
 	// roaming profile.
 	credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
 	const bool saved = CredWriteW(&credential, 0) != FALSE;
+	const DWORD error = saved ? 0 : GetLastError();
 	SecureZeroMemory(blob.data(), blob.size());
+	if (!saved)
+		obs_log(LOG_WARNING, "Credential Manager: saving '%s' failed (error %lu)", name.c_str(), error);
 	return saved;
 }
 
 std::optional<std::string> LoadSecret(const std::string &name)
 {
 	PCREDENTIALW credential = nullptr;
-	if (!CredReadW(Target(name).c_str(), CRED_TYPE_GENERIC, 0, &credential))
+	if (!CredReadW(Target(name).c_str(), CRED_TYPE_GENERIC, 0, &credential)) {
+		const DWORD error = GetLastError();
+		if (error != ERROR_NOT_FOUND)
+			obs_log(LOG_WARNING, "Credential Manager: reading '%s' failed (error %lu)", name.c_str(),
+				error);
 		return std::nullopt;
+	}
 	std::string secret(reinterpret_cast<const char *>(credential->CredentialBlob), credential->CredentialBlobSize);
 	CredFree(credential);
 	return secret;
@@ -64,7 +75,13 @@ std::optional<std::string> LoadSecret(const std::string &name)
 
 bool DeleteSecret(const std::string &name)
 {
-	return CredDeleteW(Target(name).c_str(), CRED_TYPE_GENERIC, 0) != FALSE || GetLastError() == ERROR_NOT_FOUND;
+	if (CredDeleteW(Target(name).c_str(), CRED_TYPE_GENERIC, 0) != FALSE)
+		return true;
+	const DWORD error = GetLastError();
+	if (error == ERROR_NOT_FOUND)
+		return true;
+	obs_log(LOG_WARNING, "Credential Manager: removing '%s' failed (error %lu)", name.c_str(), error);
+	return false;
 }
 
 } // namespace langlive::obsplugin::obs

@@ -45,10 +45,15 @@ struct StreamState {
 // Returns every violation, in reporting order. Empty means the stream may
 // start.
 //
+// With a chosen scenario (the one the streamer picked for the live), the
+// output resolution must be that scenario's; without one, either
+// scenario's resolution passes.
+//
 // FPS and bitrate limits depend on the output resolution, so they are only
 // checked when the resolution is valid. When it is not, applying the
 // recommended settings for a scenario fixes fps and bitrate as well.
-std::vector<Violation> Validate(const StreamState &state, Orientation orientation);
+std::vector<Violation> Validate(const StreamState &state, Orientation orientation,
+				std::optional<Scenario> chosen = std::nullopt);
 
 // The scenario whose resolution matches the output for this orientation,
 // or nullopt if the resolution matches none.

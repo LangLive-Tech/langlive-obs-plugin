@@ -7,7 +7,6 @@
 #include <vector>
 
 class QPushButton;
-class QRadioButton;
 
 namespace langlive::obsplugin {
 class PluginController;
@@ -29,8 +28,6 @@ private:
 
 	PluginController &controller_;
 	std::vector<core::Violation> violations_;
-	QRadioButton *generalRadio_ = nullptr;
-	QRadioButton *highQualityRadio_ = nullptr;
 	QPushButton *applyButton_ = nullptr;
 };
 

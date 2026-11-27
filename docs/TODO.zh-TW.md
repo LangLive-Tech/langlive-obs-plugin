@@ -84,6 +84,11 @@
   這個限制時（macOS 12 內建的 libcurl）完全不跟隨
 - [x] API 用戶端：`ret_code` 對應錯誤（99300 過於頻繁、99301 簡訊上限、99302 無開播資格、99303 登入失效、99304 Web 直播中）；JSON 解析以文件範例測試
 - [x] 依 OBS 語系送 `X-LOCAL` header（zh-TW、zh-CN，其他用 en-US），讓 `ret_msg` 與介面語言一致
+- [x] 每個 API 請求帶用戶端 header（規格 7 數據追蹤；後端於 `streaming/start` 依直播記錄）：`X-Plugin-Version`、
+  `X-OBS-Version`（執行中的 OBS）、`X-OS`（`macOS 15.6.1`、`Windows 11 10.0.26100`）、`X-OS-Arch`（`arm64`、`x86_64`）；
+  不送往儲存空間或 CDN 網址。已在 macOS 與 Windows 11 確認
+  - [ ] 後端確認 header 名稱並記錄；正式版發佈前需定案，已發佈的版本會一直送出當時的名稱
+  - [ ] （待定）Windows ARM 機器上的 x64 OBS 是否另外標示（如 `x86_64-on-arm64`），視後端需求
 - [x] 介面語系：繁體中文、簡體中文（`zh-CN.ini`）、英文；其他語系顯示英文。文案依 PM 提供的文字表（2026-11-19）
 - [x] 排查用 log：每次 API 呼叫（路徑、HTTP 狀態、`ret_code`、耗時）、開播與關播的 `live_id`、API 語系、開播前檢查不通過的項目與當時的編碼設定。不記 token、推流碼與手機號碼
 - [x] 以 libcurl 連 HTTPS（`src/obs/curl-http.*`）：OBS 沒有附 Qt 的 TLS 後端，Qt Network 的請求都會以
@@ -107,7 +112,13 @@
   取出；若之後後端加上 `data.nickname`，會優先使用
 - [x] `topic_id`、`ret_code` 的型別：文件字串、數字兩種寫法都有，但 QA 後端實際回應（2026-11-17）`ret_code` 一律是字串、
   `topic_id` 一律是數字。插件兩種都接受
-- [x] 更新 token：後端目前沒有這個 API（2026-11-17 確認），token 一週後過期時，主播要重新登入
+- [x] ~~更新 token：後端目前沒有這個 API（2026-11-17 確認），token 一週後過期時，主播要重新登入~~（由下一項取代）
+- [x] 登入續命（後端新增 `token/refresh`）：按開始直播時 token 滿 5 天就續命；插件沒有直播時收到 99303 先續命一次。
+  規格：[TOKEN-REFRESH.zh-TW.md](TOKEN-REFRESH.zh-TW.md)。token、refresh token 與取得時間一起存在安全儲存的 `session-token`
+  項目（JSON；舊版存的純 token 仍可讀取）
+  - [x] QA 後端實測（2026-11-27）：登入有回 refresh token；token 6 天時開始直播會先續命，再用新 token 開播；續命後舊 token
+    回 99303；同一次登入第 4 次續命被拒，插件登出且不開播
+  - [ ] 尚未在後端實測：登出後續命被拒；token 在寬限期內時，OBS 啟動時的續命
 - [x] 登入是否有效由後端決定。任何帶 token 的 API 回 99303（token 失效）或 99302（帳號已無 OBS 開播權限）都會登出，並提示原因。
   OBS 載入完成時，用一次 `streaming/info` 檢查上次保存的登入（和補關播共用同一次呼叫），所以 token 被註銷時會在啟動時就登出，
   不用等到下次開播；沒有網路時保留登入
@@ -147,6 +158,10 @@
 
 - [x] 依 wireframe 完成開播對話框：封面與裁切（800 × 800）、標題、開播推送文案、主／副衝刺活動、直播頻道、直播方向提示、直播場景、儲存設定、開始／結束直播
 - [x] 「儲存設定」也會依直播場景與直播方向套用建議的推流設定（規格 4.6）
+- [x] 「開始直播」時，若表單選的直播場景插件尚未套用過（剛切換，或從未套用），先直接套用（同「儲存設定」），不另外詢問；插件會記住套用過的
+  直播場景與方向（`go-live.json` 的 `applied_spec`）。之後依表單選的直播場景檢查，而不是依解析度對到的場景，所以只有套用後在 OBS 裡改過設定
+  （例如選「聊天、一般直播」但在 OBS 改成 1080p），或 OBS 拒絕套用時，才會跳出「OBS 推流設定異常」，套用時使用表單所選的直播場景。符合規格的設定
+  不更動。舊版沒有 `applied_spec`，第一次開始直播時會套用一次
 - [x] 直播中：標題為「開播 · 直播中」、顯示提示、所有欄位與「儲存設定」停用，只能「結束直播」
 - [x] 開播成功後自動關閉；開播前檢查不通過時保持開啟，異常對話框疊在上面
 - [x] 關閉（X 或 ESC）只是隱藏，所以不存檔的主／副衝刺活動與直播頻道會保留到登出
@@ -186,7 +201,8 @@
 - [x] 進階輸出模式用品質為準的碼率控制（CRF、CQP、ICQ、無損）時，位元率設定不是上限，所以位元率檢查不通過；套用設定一律設成 CBR
   （VideoToolbox 沒有 CBR 時會改用 ABR）
 - [x] 只檢查從開播對話框開播的直播（已與 PM 確認）：插件無法判斷 OBS 原生「開始串流」是不是推到浪LIVE，所以這類推流一律不檢查、不更動
-- [x] 依 wireframe 完成「OBS 推流設定異常」對話框：解析度有誤時可選直播場景
+- [x] 依 wireframe 完成「OBS 推流設定異常」對話框
+- [x] 「OBS 推流設定異常」不再讓主播選擇直播場景（原本解析度有誤時會顯示場景選項）：直播場景以開播視窗所選為準，「套用設定並開始直播」套用該場景
 - [x] 套用建議設定只改輸出解析度，不改來源（畫布）解析度，因為畫布是主播排好的場景。不檢查畫布長寬比（已與 PM 確認）：
   畫布和帳號方向不同也照常開播、不跳訊息，怎麼播由主播決定
 - [x] 「套用設定並開始直播」（規格 4.7.2）：套用設定後，重新開始被檢查擋下的直播：用同一份表單再呼叫一次 `streaming/start`
@@ -235,11 +251,11 @@
 - [ ] 已發佈版本同步到 GitHub
   - [x] `deploy:prod` 之後執行 `sync:github`：每個正式版在 GitHub 的 `main` 上一個 commit（內容等於該 tag，不推送內部歷史）、
     打上 tag，並建立附上正式版安裝檔的 GitHub Release（`scripts/ci/sync-github.sh`）；GitLab Release 尚未標示 released 的版本一律拒絕
-  - [ ] 建立 GitHub repo（正式對外公開前先設私有），並在 GitLab 專案設定加入 `GITHUB_REPOSITORY` 與 protected、masked 的
+  - [x] 建立 GitHub repo（正式對外公開前先設私有），並在 GitLab 專案設定加入 `GITHUB_REPOSITORY` 與 protected、masked 的
     `GITHUB_PUSH_TOKEN`；在 `main` 手動執行 `check:github-access` 確認
-  - [ ] repo 仍為私有時試跑：以 `SYNC_TAG=v0.1.7` 手動執行 `sync:github:tag`，到 GitHub 確認 commit、tag 與 Release，
-    再刪除並重建 repo（並在 token 重新選取該 repo），讓第一個正式版成為 GitHub 上的第一個 commit
-  - [ ] 第一個正式版發佈時完成首次同步，並到 GitHub 確認 tag、`main` 與 Release
+  - [x] 第一個正式版發佈時完成首次同步（1.0.8，為 GitHub 上的第一個 commit），並到 GitHub 確認 tag、`main` 與 Release
+  - [x] Release notes 每版人工審閱：在 `main` 手動執行 `github:release-notes`（帶 `SYNC_TAG`、`RELEASE_NOTES`）
+  - [ ] 正式對外公開前將 repo 改為公開
 
 ## 發佈（S3／CDN）
 

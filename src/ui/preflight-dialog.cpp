@@ -6,13 +6,11 @@
 #include "ui/style.hpp"
 #include "ui/text.hpp"
 
-#include <QButtonGroup>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPointer>
 #include <QPushButton>
-#include <QRadioButton>
 #include <QSizePolicy>
 #include <QVBoxLayout>
 
@@ -62,34 +60,9 @@ PreflightDialog::PreflightDialog(PluginController &controller, std::vector<core:
 	}
 	body->addLayout(list);
 
-	// With a wrong resolution the streamer picks the scenario to apply;
-	// otherwise the current resolution already decides it.
-	const bool chooseScenario = core::HasResolutionViolation(violations_);
-	if (chooseScenario) {
-		body->addSpacing(4);
-		body->addWidget(MakeDivider(card));
-	}
-	body->addWidget(MakeHintLabel(Text(chooseScenario ? "Preflight.HintChooseScenario" : "Preflight.Hint"), card));
-
-	if (chooseScenario) {
-		body->addWidget(MakeFieldLabel(Text("Scenario.Title"), card));
-		generalRadio_ = new QRadioButton(Text("Scenario.General"), card);
-		highQualityRadio_ = new QRadioButton(Text("Scenario.HighQuality"), card);
-		auto *cards = new QHBoxLayout();
-		cards->setSpacing(12);
-		auto *group = new QButtonGroup(card);
-		for (QRadioButton *radio : {generalRadio_, highQualityRadio_}) {
-			radio->setObjectName(QStringLiteral("scenarioCard"));
-			radio->setCursor(Qt::PointingHandCursor);
-			radio->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-			group->addButton(radio);
-			cards->addWidget(radio, 1);
-		}
-		// Start from the scenario the streamer saved in the go-live dialog.
-		(controller_.Settings().scenario == core::Scenario::HighQuality ? highQualityRadio_ : generalRadio_)
-			->setChecked(true);
-		body->addLayout(cards);
-	}
+	// The scenario is the one chosen in the go-live dialog; applying it
+	// fixes the resolution too, so the streamer does not choose again here.
+	body->addWidget(MakeHintLabel(Text("Preflight.Hint"), card));
 	layout->addLayout(body);
 
 	// Action
@@ -111,9 +84,7 @@ PreflightDialog::PreflightDialog(PluginController &controller, std::vector<core:
 
 void PreflightDialog::OnApplyClicked()
 {
-	core::Scenario scenario = controller_.CurrentScenario();
-	if (highQualityRadio_)
-		scenario = highQualityRadio_->isChecked() ? core::Scenario::HighQuality : core::Scenario::General;
+	const core::Scenario scenario = controller_.ChosenScenario();
 
 	// Video and audio codecs other than H.264 / AAC are switched to x264 /
 	// AAC by ApplySpec; the streamer asked for the fix with this button.

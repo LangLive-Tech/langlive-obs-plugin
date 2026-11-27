@@ -38,7 +38,7 @@
     },
     "name": "langlive-obs-plugin",
     "displayName": "LangLive OBS Plugin",
-    "version": "1.0.8",
+    "version": "1.0.12",
     "author": "LangLive",
     "website": "https://www.lang.live/",
     "email": ""

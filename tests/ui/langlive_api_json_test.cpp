@@ -52,13 +52,42 @@ TEST_CASE("API sms/login: token, and the nickname from ret_msg")
 	const ApiError result = api_json::ParseEnvelope(body, &data);
 	REQUIRE(result.ok());
 
-	std::string token;
+	LoginTokens tokens;
 	std::string nickname;
-	REQUIRE(api_json::ParseLogin(data, QString::fromStdString(result.message), &token, &nickname));
-	CHECK(token == "123456");
+	REQUIRE(api_json::ParseLogin(data, QString::fromStdString(result.message), &tokens, &nickname));
+	CHECK(tokens.token == "123456");
+	CHECK(tokens.refreshToken.empty()); // a backend without token/refresh
 	CHECK(nickname == QStringLiteral("小浪").toStdString());
 
-	CHECK_FALSE(api_json::ParseLogin(QJsonObject(), QString(), &token, &nickname));
+	CHECK_FALSE(api_json::ParseLogin(QJsonObject(), QString(), &tokens, &nickname));
+}
+
+TEST_CASE("API sms/login and token/refresh: the refresh token")
+{
+	LoginTokens tokens;
+	std::string nickname;
+	REQUIRE(api_json::ParseLogin(
+		Data(R"({"ret_code":"0","ret_msg":"ok","data":{"authorization_token":"123456","refresh_token":"654321"}})"),
+		QString(), &tokens, &nickname));
+	CHECK(tokens.token == "123456");
+	CHECK(tokens.refreshToken == "654321");
+
+	tokens = {};
+	REQUIRE(api_json::ParseLoginTokens(
+		Data(R"({"ret_code":"0","ret_msg":"ok","data":{"authorization_token":"A2","refresh_token":"R2"}})"),
+		&tokens));
+	CHECK(tokens.token == "A2");
+	CHECK(tokens.refreshToken == "R2");
+	CHECK_FALSE(api_json::ParseLoginTokens(Data(R"({"ret_code":"0","ret_msg":"ok","data":{}})"), &tokens));
+}
+
+TEST_CASE("API token/refresh: a refusal as the QA backend answers it (data: [])")
+{
+	QJsonObject data;
+	const ApiError result = api_json::ParseEnvelope(
+		QStringLiteral(R"({"ret_code":"99303","ret_msg":"expired","data":[]})").toUtf8(), &data);
+	CHECK(result.kind == ApiError::Kind::SessionExpired);
+	CHECK(data.isEmpty());
 }
 
 TEST_CASE("API streaming/info: the documented example")
@@ -236,10 +265,11 @@ TEST_CASE("API qrcode/verify: its states and errors")
 
 	// Logged in: the token, and the nickname from ret_msg as for sms/login.
 	REQUIRE(parse("{\"ret_code\":\"0\",\"ret_msg\":\"Streamer\uff0c\u767b\u5165\u6210\u529f\","
-		      "\"data\":{\"authorization_token\":\"TOKEN\"}}",
+		      "\"data\":{\"authorization_token\":\"TOKEN\",\"refresh_token\":\"REFRESH\"}}",
 		      &error, &state));
 	CHECK(state.status == QrLoginState::Status::LoggedIn);
 	CHECK(state.token == "TOKEN");
+	CHECK(state.refreshToken == "REFRESH");
 	CHECK(state.nickname == "Streamer");
 	CHECK_FALSE(parse(R"({"ret_code":"0","ret_msg":"ok","data":{}})", &error, &state));
 	CHECK(error.kind == ApiError::Kind::InvalidResponse);

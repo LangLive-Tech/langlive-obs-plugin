@@ -19,7 +19,7 @@ target_include_directories(doctest SYSTEM INTERFACE "${doctest_SOURCE_DIR}")
 add_executable(langlive-core-tests)
 target_sources(
   langlive-core-tests
-  PRIVATE main.cpp phone_test.cpp redaction_test.cpp stream_spec_test.cpp update_test.cpp validation_test.cpp version_test.cpp website_test.cpp
+  PRIVATE main.cpp client_info_test.cpp phone_test.cpp redaction_test.cpp stream_spec_test.cpp update_test.cpp validation_test.cpp version_test.cpp website_test.cpp
 )
 target_link_libraries(langlive-core-tests PRIVATE langlive::obsplugin::core doctest::doctest)
 

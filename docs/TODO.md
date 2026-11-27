@@ -115,6 +115,12 @@ when the build sets `LANGLIVE_API_BASE_URL`, otherwise `MockLangLiveApi`, which 
 - [x] API client: `ret_code` mapped to errors (99300 too frequent, 99301 SMS limit, 99302 not eligible, 99303 session
   expired, 99304 live on the website); JSON parsing tested against the documented examples
 - [x] `X-LOCAL` header from OBS's language (zh-TW, zh-CN, otherwise en-US), so `ret_msg` matches the UI language
+- [x] Client headers on every API request (spec 7, data tracking; recorded per live at `streaming/start`):
+  `X-Plugin-Version`, `X-OBS-Version` (the running OBS), `X-OS` (`macOS 15.6.1`, `Windows 11 10.0.26100`),
+  `X-OS-Arch` (`arm64`, `x86_64`); not sent to the storage or CDN URLs. Checked on macOS and Windows 11
+  - [ ] The backend confirms the header names and records them; fix the names before a production release, since
+    released versions keep sending theirs
+  - [ ] (Open) Mark an x64 OBS on a Windows ARM machine (e.g. `x86_64-on-arm64`), if the backend wants it
 - [x] UI languages: Traditional Chinese, Simplified Chinese (`zh-CN.ini`), and English; other languages show English. Copy
   from the PM's string sheet (2026-11-19)
 - [x] Log for troubleshooting: every API call (path, HTTP status, `ret_code`, time taken), `live_id` on open and close,
@@ -149,7 +155,15 @@ when the build sets `LANGLIVE_API_BASE_URL`, otherwise `MockLangLiveApi`, which 
   added
 - [x] `topic_id` and `ret_code` types: the documentation uses both strings and numbers, but the QA backend
   (2026-11-17) always sends `ret_code` as a string and `topic_id` as a number. The plugin accepts both
-- [x] Token refresh: the backend has none (2026-11-17), so a streamer logs in again when the token expires after a week
+- [x] ~~Token refresh: the backend has none~~ (2026-11-17), so a streamer logs in again when the token expires after a week (superseded below)
+- [x] Token refresh (`token/refresh`, added by the backend): refresh on Go Live once the token is 5 days old, and once
+  on 99303 while no plugin live runs. Specification: [TOKEN-REFRESH.md](TOKEN-REFRESH.md). The token, refresh token
+  and issue time share the `session-token` secure-storage item (JSON; a bare token from older versions still loads)
+  - [x] Tested on the QA backend (2026-11-27): a login returns a refresh token, Go Live with a token 6 days old
+    refreshes first and goes live with the new one, the old token then answers 99303, and the 4th refresh of a login
+    is refused, which logs out without a live
+  - [ ] Not tested on a backend yet: a refresh after logout is refused; the refresh on OBS start for a token in its
+    grace period
 - [x] The backend decides whether a login is still valid. 99303 (invalid token) and 99302 (the account may no
   longer stream from OBS) from any call that sends the token log out, and a notice says which. When OBS has loaded, a
   login restored from the last session is checked with one `streaming/info` (the same one that recovers a live left
@@ -208,6 +222,12 @@ when the build sets `LANGLIVE_API_BASE_URL`, otherwise `MockLangLiveApi`, which 
 - [x] Go-live dialog per the wireframe: cover with cropping (800 × 800), title, push notification, main / sub events,
   channel, orientation hint, scenario, save, start / end live
 - [x] Save also applies the recommended stream settings for the scenario and orientation (spec 4.6)
+- [x] Go Live with a scenario the plugin has not applied (switched in the form, or never applied) applies it first,
+  as Save does, without asking; the plugin remembers the applied scenario and orientation (`applied_spec` in
+  `go-live.json`). The check then judges the settings against the chosen scenario, not whichever scenario the
+  resolution matches, so the check dialog appears only for settings changed in OBS since (e.g. 1080p set in OBS with
+  "Chat / general" chosen) or when OBS refuses them; it applies the chosen scenario. Settings that pass are not
+  changed. Versions without `applied_spec` apply once on the first Go Live
 - [x] While live: title "Go Live · Live", a notice, every field and Save disabled; only End Live is available
 - [x] Closes once the live starts; stays open under the pre-stream check's dialog when the check fails
 - [x] Closing (X or Escape) only hides it, so the events and channel, which are not saved to disk, are kept until logout
@@ -269,7 +289,9 @@ when the build sets `LANGLIVE_API_BASE_URL`, otherwise `MockLangLiveApi`, which 
   its bitrate setting is no limit; applying the settings always sets CBR (VideoToolbox falls back to ABR without CBR)
 - [x] Only lives started from the go-live dialog are checked (agreed with the PM): the plugin cannot tell whether OBS's
   own Start Streaming goes to LangLive, so such streams are never checked or changed
-- [x] "OBS 推流設定異常" dialog per the wireframe, with scenario cards when the resolution is wrong
+- [x] "OBS 推流設定異常" dialog per the wireframe
+- [x] The dialog no longer offers a scenario choice (it had scenario cards when the resolution was wrong): the scenario
+  is the one chosen in the go-live dialog, and its apply button applies that one
 - [x] Applying the recommended settings changes only the output resolution, never the canvas (base resolution): it
   holds the streamer's scene layout. The canvas aspect ratio is not checked (agreed with the PM): a canvas that does
   not match the account's orientation still goes live without a message, since how to stream is the streamer's choice
@@ -340,12 +362,13 @@ when the build sets `LANGLIVE_API_BASE_URL`, otherwise `MockLangLiveApi`, which 
   - [x] `sync:github` after `deploy:prod`: one commit per release on GitHub's `main` (the tag's tree, not our history),
     the tag, and the GitHub Release with the production installers (`scripts/ci/sync-github.sh`); refuses a version
     whose GitLab Release is not released
-  - [ ] Create the GitHub repository (private until the public release) and set `GITHUB_REPOSITORY` and the protected,
+  - [x] Create the GitHub repository (private until the public release) and set `GITHUB_REPOSITORY` and the protected,
     masked `GITHUB_PUSH_TOKEN` in the GitLab project settings; run the manual `check:github-access` job on `main`
-  - [ ] Test run while the repository is private: play `sync:github:tag` with `SYNC_TAG=v0.1.7`, check the commit,
-    tag and Release on GitHub, then delete and recreate the repository (and re-select it in the token) so the first
-    official release is GitHub's first commit
-  - [ ] First sync with the first official release, then check the tag, `main` and the Release on GitHub
+  - [x] First sync with the first official release (1.0.8, GitHub's first commit), then check the tag, `main` and the
+    Release on GitHub
+  - [x] Release notes, reviewed by hand for each version: the manual `github:release-notes` job on `main`
+    (`SYNC_TAG`, `RELEASE_NOTES`)
+  - [ ] Make the repository public before the public launch
 
 ## Release publishing (S3 / CDN)
 

@@ -22,7 +22,9 @@ ApiError ParseResponse(long httpStatus, const std::string &transportError, const
 
 // The data object of each response. Return false if a required field is
 // missing.
-bool ParseLogin(const QJsonObject &data, const QString &retMsg, std::string *token, std::string *nickname);
+bool ParseLogin(const QJsonObject &data, const QString &retMsg, LoginTokens *tokens, std::string *nickname);
+// token/refresh: the new token and refresh token.
+bool ParseLoginTokens(const QJsonObject &data, LoginTokens *tokens);
 // False without stream_info: the live state would be unknown, not "not live".
 bool ParseStreamingInfo(const QJsonObject &data, StreamingInfo *info);
 bool ParseStreamTarget(const QJsonObject &data, StreamTarget *target);

@@ -17,6 +17,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
 #include "app/plugin-controller.hpp"
+#include "obs/client-info.hpp"
 #include "obs/http-langlive-api.hpp"
 #include "obs/obs-settings-store.hpp"
 #include "obs/obs-streaming-host.hpp"
@@ -168,8 +169,14 @@ MODULE_EXPORT void obs_module_post_load(void)
 	} else {
 		const std::string apiLocale = langlive::obsplugin::ApiLocale(obs_get_locale());
 		obs_log(LOG_INFO, "LangLive API language: %s (OBS: %s)", apiLocale.c_str(), obs_get_locale());
-		g_plugin->api = std::make_unique<HttpLangLiveApi>(
-			LANGLIVE_API_BASE_URL, std::string("langlive-obs-plugin/") + PLUGIN_VERSION, apiLocale);
+		const langlive::obsplugin::core::ClientInfo client =
+			langlive::obsplugin::obs::CurrentClientInfo(PLUGIN_VERSION);
+		obs_log(LOG_INFO, "client info for the LangLive API: OBS %s, %s, %s", client.obsVersion.c_str(),
+			client.os.c_str(), client.osArch.c_str());
+		g_plugin->api = std::make_unique<HttpLangLiveApi>(LANGLIVE_API_BASE_URL,
+								  std::string("langlive-obs-plugin/") + PLUGIN_VERSION,
+								  apiLocale,
+								  langlive::obsplugin::core::ClientHeaders(client));
 		g_plugin->controller.SetApi(g_plugin->api.get());
 	}
 	g_plugin->menu = new LangLiveMenu(g_plugin->controller, mainWindow, LANGLIVE_QA_BUILD);

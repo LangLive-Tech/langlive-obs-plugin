@@ -9,6 +9,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 class QJsonObject;
 
@@ -16,16 +18,19 @@ namespace langlive::obsplugin::obs {
 
 // The LangLive API over HTTPS (libcurl, see CurlHttp). `baseUrl` is the API domain
 // ({DOMAIN} in the API documentation), set at build time; `locale` is the
-// X-LOCAL header (see ApiLocale). Must be used on
-// the main thread; callbacks run there.
+// X-LOCAL header (see ApiLocale); `clientHeaders` (core::ClientHeaders) go
+// with every API request, but not to the storage or CDN URLs the API hands
+// out. Must be used on the main thread; callbacks run there.
 class HttpLangLiveApi final : public LangLiveApi {
 public:
-	HttpLangLiveApi(std::string baseUrl, std::string userAgent, std::string locale);
+	HttpLangLiveApi(std::string baseUrl, std::string userAgent, std::string locale,
+			std::vector<std::pair<std::string, std::string>> clientHeaders = {});
 	~HttpLangLiveApi() override;
 
 	void SendSmsCode(const std::string &cellphone, std::function<void(ApiError)> done) override;
 	void LoginWithSmsCode(const std::string &cellphone, const std::string &code,
-			      std::function<void(ApiError, std::string, std::string)> done) override;
+			      std::function<void(ApiError, LoginTokens, std::string)> done) override;
+	void RefreshLogin(const std::string &refreshToken, std::function<void(ApiError, LoginTokens)> done) override;
 	void FetchStreamingInfo(const std::string &token, std::function<void(ApiError, StreamingInfo)> done) override;
 	void SaveStreamingSettings(const std::string &token, const StreamingSettings &settings,
 				   std::function<void(ApiError)> done) override;
@@ -60,6 +65,7 @@ private:
 	std::string baseUrl_;
 	std::string userAgent_;
 	std::string locale_;
+	std::vector<std::pair<std::string, std::string>> clientHeaders_;
 	// Last: destroyed first, so no callback runs into a destroyed member.
 	std::unique_ptr<CurlHttp> http_;
 };

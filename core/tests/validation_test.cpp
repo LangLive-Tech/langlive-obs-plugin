@@ -83,6 +83,26 @@ TEST_CASE("resolution must match the account orientation")
 	      Violations{Violation::LandscapeResolutionMismatch});
 }
 
+TEST_CASE("a chosen scenario: the resolution must be that scenario's")
+{
+	CHECK(Validate(ValidState(1280, 720, 25, 3000), Orientation::Landscape, Scenario::General).empty());
+	CHECK(Validate(ValidState(1920, 1080, 30, 6000), Orientation::Landscape, Scenario::HighQuality).empty());
+	CHECK(Validate(ValidState(1080, 1920, 30, 6000), Orientation::Portrait, Scenario::HighQuality).empty());
+
+	// Valid for the other scenario: a resolution violation, fps and bitrate not judged.
+	CHECK(Validate(ValidState(1920, 1080, 30, 6000), Orientation::Landscape, Scenario::General) ==
+	      Violations{Violation::LandscapeResolutionMismatch});
+	CHECK(Validate(ValidState(1280, 720, 25, 3000), Orientation::Landscape, Scenario::HighQuality) ==
+	      Violations{Violation::LandscapeResolutionMismatch});
+	CHECK(Validate(ValidState(720, 1280, 25, 3000), Orientation::Portrait, Scenario::HighQuality) ==
+	      Violations{Violation::PortraitResolutionMismatch});
+
+	// Lower fps and bitrate than the chosen spec still pass.
+	CHECK(Validate(ValidState(1280, 720, 24, 2500), Orientation::Landscape, Scenario::General).empty());
+	CHECK(Validate(ValidState(1280, 720, 25, 3001), Orientation::Landscape, Scenario::General) ==
+	      Violations{Violation::BitrateTooHigh720p});
+}
+
 TEST_CASE("fps limit depends on resolution")
 {
 	CHECK(Validate(ValidState(1280, 720, 30, 3000), Orientation::Landscape) ==

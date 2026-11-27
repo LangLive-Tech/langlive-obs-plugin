@@ -18,6 +18,7 @@ add_library(langlive::obsplugin::core ALIAS langlive-core)
 target_sources(
   langlive-core
   PRIVATE
+    src/client_info.cpp
     src/phone.cpp
     src/redaction.cpp
     src/stream_spec.cpp
@@ -29,6 +30,7 @@ target_sources(
     FILE_SET HEADERS
     BASE_DIRS include
     FILES
+      include/langlive/obsplugin/core/client_info.hpp
       include/langlive/obsplugin/core/phone.hpp
       include/langlive/obsplugin/core/redaction.hpp
       include/langlive/obsplugin/core/stream_spec.hpp

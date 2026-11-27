@@ -22,7 +22,7 @@ std::optional<Scenario> MatchScenario(const StreamState &state, Orientation orie
 	return std::nullopt;
 }
 
-std::vector<Violation> Validate(const StreamState &state, Orientation orientation)
+std::vector<Violation> Validate(const StreamState &state, Orientation orientation, std::optional<Scenario> chosen)
 {
 	std::vector<Violation> violations;
 
@@ -38,7 +38,7 @@ std::vector<Violation> Validate(const StreamState &state, Orientation orientatio
 		violations.push_back(Violation::KeyframeIntervalZero);
 
 	const std::optional<Scenario> scenario = MatchScenario(state, orientation);
-	if (!scenario) {
+	if (!scenario || (chosen && *scenario != *chosen)) {
 		violations.push_back(orientation == Orientation::Portrait ? Violation::PortraitResolutionMismatch
 									  : Violation::LandscapeResolutionMismatch);
 		return violations;

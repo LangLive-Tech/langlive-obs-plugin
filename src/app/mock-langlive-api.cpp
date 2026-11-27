@@ -42,10 +42,21 @@ void MockLangLiveApi::SendSmsCode(const std::string &cellphone, std::function<vo
 }
 
 void MockLangLiveApi::LoginWithSmsCode(const std::string &cellphone, const std::string &code,
-				       std::function<void(ApiError, std::string, std::string)> done)
+				       std::function<void(ApiError, LoginTokens, std::string)> done)
 {
 	(void)code;
-	done({}, kTokenPrefix + cellphone, cellphone.empty() ? std::string("Test Streamer") : cellphone);
+	done({}, {kTokenPrefix + cellphone, kRefreshTokenPrefix + cellphone},
+	     cellphone.empty() ? std::string("Test Streamer") : cellphone);
+}
+
+void MockLangLiveApi::RefreshLogin(const std::string &refreshToken, std::function<void(ApiError, LoginTokens)> done)
+{
+	if (refreshToken.rfind(kRefreshTokenPrefix, 0) != 0) {
+		done(SessionExpired(), {});
+		return;
+	}
+	const std::string id = "refreshed-" + std::to_string(++refreshes_);
+	done({}, {kTokenPrefix + id, kRefreshTokenPrefix + id});
 }
 
 void MockLangLiveApi::FetchStreamingInfo(const std::string &token, std::function<void(ApiError, StreamingInfo)> done)
@@ -161,19 +172,24 @@ void MockLangLiveApi::CheckQrLogin(const QrLoginCode &code, std::function<void(A
 {
 	const auto it = qrChecks_.find(code.uuid);
 	if (it == qrChecks_.end()) {
-		done({}, {QrLoginState::Status::Expired, {}, {}});
+		done({}, {QrLoginState::Status::Expired, {}, {}, {}});
 		return;
 	}
 	// Like the backend: "scanned" once, then waiting again for the
 	// confirmation.
 	const int checks = ++it->second;
 	if (checks == 3) {
-		done({}, {QrLoginState::Status::Scanned, {}, {}});
+		done({}, {QrLoginState::Status::Scanned, {}, {}, {}});
 	} else if (checks < 5) {
-		done({}, {QrLoginState::Status::Waiting, {}, {}});
+		done({}, {QrLoginState::Status::Waiting, {}, {}, {}});
 	} else {
 		qrChecks_.erase(it); // used once
-		done({}, {QrLoginState::Status::LoggedIn, std::string(kTokenPrefix) + "qr", "QR Streamer"});
+		QrLoginState state;
+		state.status = QrLoginState::Status::LoggedIn;
+		state.token = std::string(kTokenPrefix) + "qr";
+		state.refreshToken = std::string(kRefreshTokenPrefix) + "qr";
+		state.nickname = "QR Streamer";
+		done({}, state);
 	}
 }
 
