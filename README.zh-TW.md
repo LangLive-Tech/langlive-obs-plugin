@@ -103,7 +103,7 @@ cmake --install build_x64 --config RelWithDebInfo --prefix install
 pwsh scripts/windows/package-windows-installer.ps1
 ```
 
-這樣建置的安裝檔沒有簽章。CI 會為版本 tag 的 macOS 安裝檔簽章並公證；Windows 的程式碼簽章預計之後加入。
+這樣建置的安裝檔沒有簽章。CI 會為版本 tag 的 macOS 安裝檔簽章並公證，並為 Windows 安裝檔與插件 DLL 簽章。
 
 Windows 11 的「智慧型應用程式控制」會擋下未簽章的 DLL，開著的時候 OBS 無法載入你自己建置的插件。
 請在開發機上關閉（Windows 安全性 > 應用程式與瀏覽器控制 > 智慧型應用程式控制）。

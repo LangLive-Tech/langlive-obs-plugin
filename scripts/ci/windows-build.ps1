@@ -77,4 +77,7 @@ $InstallDir = Join-Path $ProjectRoot 'install'
 if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }
 Invoke-Checked cmake @('--install', 'build_x64', '--config', $Configuration, '--prefix', $InstallDir)
 
-& "$PSScriptRoot/../windows/package-windows-installer.ps1" -Configuration $Configuration -IsccPath $Iscc
+# Version tags (QA and production installers) are signed; so is a pipeline
+# run with WINDOWS_SIGN=1, to try it. Branch builds stay unsigned.
+$Sign = [bool] $env:CI_COMMIT_TAG -or $env:WINDOWS_SIGN -eq '1'
+& "$PSScriptRoot/../windows/package-windows-installer.ps1" -Configuration $Configuration -IsccPath $Iscc -Sign:$Sign

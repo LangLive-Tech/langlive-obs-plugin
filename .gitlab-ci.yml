@@ -119,6 +119,9 @@ unit-tests:windows:
     paths:
       - release/*/*.pkg
 
+# Version tags (QA and production installers) are signed with the code-signing
+# token on the runner; so is a pipeline run with WINDOWS_SIGN=1, to try it
+# (scripts/ci/windows-build.ps1). Branch builds stay unsigned.
 .build-windows:
   tags: [obs-windows]
   interruptible: true

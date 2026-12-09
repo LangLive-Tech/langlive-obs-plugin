@@ -38,6 +38,13 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayName={#MyAppName}
 PrivilegesRequired=lowest
+#ifdef Sign
+; package-windows-installer.ps1 -Sign defines the "langlive" sign tool
+; (sign-files.ps1). Also signs the uninstaller. No retries: a wrong PIN
+; counts against the token's retry limit.
+SignTool=langlive
+SignToolRetryCount=0
+#endif
 
 [Files]
 ; Debug symbols (.pdb) stay with the build artifacts, not on streamers' machines.

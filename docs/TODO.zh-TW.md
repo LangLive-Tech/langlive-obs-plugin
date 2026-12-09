@@ -44,10 +44,15 @@
 
 ### Windows
 
-- [ ] Authenticode 程式碼簽章憑證（OV 或 EV）。私鑰必須存放在 HSM／硬體金鑰中，所以要選 CI 能呼叫的簽章服務（例如憑證商提供的雲端 HSM／簽章服務）
-- [ ] 以 `signtool sign /fd sha256 /tr <時間戳記網址> /td sha256` 簽署插件 DLL 與安裝檔 `.exe`
-- [ ] 解除安裝程式也要簽章（`installer.iss.in` 的 Inno Setup `SignTool` 指令）
-- [ ] 在 CI 驗證：`signtool verify /pa /v`
+- [x] Authenticode 程式碼簽章憑證：DigiCert OV，存放在 SafeNet eToken 5110+ FIPS（有效到 2027-12-09），插在
+  obs-windows runner 上。runner 服務（SYSTEM）把 PIN 放在 signtool 的 `/kc` 使用
+- [x] 以 `signtool sign /fd sha256 /tr <時間戳記網址> /td sha256` 簽署插件 DLL 與安裝檔 `.exe`
+  （`scripts/windows/sign-files.ps1`，版本 tag 與 `WINDOWS_SIGN=1`；protected 的 `WINDOWS_SIGN_*` 變數）。
+  已在 runner 上以 SYSTEM 跑打包腳本測過；還沒在 tag pipeline 跑過
+- [x] 解除安裝程式也要簽章（`installer.iss.in` 的 Inno Setup `SignTool` 指令，不重試）
+- [x] 在 CI 驗證：每次簽章後跑 `signtool verify /pa`
+- [ ] 第一個有簽章的版本：在開著「智慧型應用程式控制」的 Windows 11 上確認安裝檔與 DLL，再更新 README 的「還沒有程式碼簽章」
+- [ ] 2027-12-09 前續約憑證（換 token 或金鑰時要更新 `WINDOWS_SIGN_CERT_FILE`／`WINDOWS_SIGN_KEY_CONTAINER`）
 - [ ] SmartScreen 信譽會隨下載量累積；前幾個版本要預期會出現警告
 - [ ] Windows 11 的「智慧型應用程式控制」（Smart App Control）會擋下沒有信譽的未簽章 DLL：OBS log 出現
   「An Application Control policy has blocked this file」，插件不會載入。所以 DLL 一定要簽章，不是選配。發佈前要在開啟此功能的電腦上測試

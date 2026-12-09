@@ -121,8 +121,8 @@ cmake --install build_x64 --config RelWithDebInfo --prefix install
 pwsh scripts/windows/package-windows-installer.ps1
 ```
 
-The installers built this way are unsigned. CI signs and notarizes the macOS installers for
-version tags; Windows code signing is planned.
+The installers built this way are unsigned. For version tags, CI signs and notarizes the macOS
+installers and signs the Windows installers and plugin DLL.
 
 On Windows 11, Smart App Control blocks unsigned DLLs, so OBS cannot load a plugin you built
 yourself while it is on. Turn it off on development machines (Windows Security > App & browser

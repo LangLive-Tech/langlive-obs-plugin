@@ -60,11 +60,17 @@ never in the repository.
 
 ### Windows
 
-- [ ] Authenticode code-signing certificate (OV or EV). The private key must stay in an HSM / hardware token, so pick a
-  signing service that CI can call (e.g. a cloud HSM / signing service from the certificate vendor)
-- [ ] Sign the plugin DLL and the installer `.exe` with `signtool sign /fd sha256 /tr <timestamp URL> /td sha256`
-- [ ] Sign the uninstaller too (Inno Setup `SignTool` directive in `installer.iss.in`)
-- [ ] Verify in CI: `signtool verify /pa /v`
+- [x] Authenticode code-signing certificate: DigiCert OV on a SafeNet eToken 5110+ FIPS (valid until 2027-12-09),
+  plugged into the obs-windows runner. The runner service (SYSTEM) uses it with the PIN in signtool's `/kc`
+- [x] Sign the plugin DLL and the installer `.exe` with `signtool sign /fd sha256 /tr <timestamp URL> /td sha256`
+  (`scripts/windows/sign-files.ps1`, version tags and `WINDOWS_SIGN=1`; protected `WINDOWS_SIGN_*` variables).
+  Tested as SYSTEM on the runner with the packaging script; not yet in a tag pipeline
+- [x] Sign the uninstaller too (Inno Setup `SignTool` directive in `installer.iss.in`, no retries)
+- [x] Verify in CI: `signtool verify /pa` after every signing
+- [ ] First signed release: check the installer and the DLL on a Windows 11 machine with Smart App Control on, then
+  update the READMEs' "not code-signed yet"
+- [ ] Renew the certificate before 2027-12-09 (new token or key: update `WINDOWS_SIGN_CERT_FILE` /
+  `WINDOWS_SIGN_KEY_CONTAINER`)
 - [ ] SmartScreen reputation builds with downloads; plan for warnings on the first releases
 - [ ] Windows 11 Smart App Control blocks unsigned DLLs that have no reputation: OBS logs "An Application Control
   policy has blocked this file" and the plugin does not load. A signed DLL is required, not optional. Test on a machine

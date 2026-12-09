@@ -2,7 +2,10 @@
 param(
     [string] $Configuration = 'RelWithDebInfo',
     [string] $InstallRoot = '',
-    [string] $IsccPath = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    [string] $IsccPath = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    # Sign the plugin DLLs, the installer and the uninstaller (sign-files.ps1;
+    # needs the code-signing token and the WINDOWS_SIGN_* variables).
+    [switch] $Sign
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,7 +43,18 @@ $Iss = $IssTemplate `
 $IssPath = "$ProjectRoot/release/installer.iss"
 Set-Content -Path $IssPath -Value $Iss -Encoding UTF8
 
-& $IsccPath $IssPath
+$IsccArgs = @($IssPath)
+if ($Sign) {
+    $SignScript = "$PSScriptRoot\sign-files.ps1"
+    $Dlls = @(Get-ChildItem "$InstallRoot\bin\64bit\*.dll" | ForEach-Object { $_.FullName })
+    if (-not $Dlls) { throw "No DLL to sign in $InstallRoot\bin\64bit" }
+    & $SignScript @Dlls
+    # Inno Setup runs this for the installer and the uninstaller; $q and $f
+    # are Inno's quote and quoted file name, not PowerShell variables.
+    $IsccArgs = @('/DSign', ('/Slanglive=powershell.exe -NoProfile -ExecutionPolicy Bypass -File $q' + $SignScript + '$q $f')) + $IsccArgs
+}
+
+& $IsccPath @IsccArgs
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC.exe failed with exit code $LASTEXITCODE"
 }

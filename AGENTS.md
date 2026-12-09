@@ -152,6 +152,14 @@ pwsh scripts/windows/package-windows-installer.ps1
   release. `MACOS_SIGN=1` on a main pipeline, or the manual `check:macos-signing` job, tries it. Certificates,
   passwords and the Apple ID never go in the repository. Re-importing a certificate or key on the runner needs the
   key partition list (`security set-key-partition-list`) and "Always Allow" again
+- Windows signing (version tags, both `build:windows` and `build-prod:windows`; `WINDOWS_SIGN=1` on a main pipeline
+  tries it): `package-windows-installer.ps1 -Sign` signs the plugin DLLs, and Inno Setup (`SignTool`) the installer
+  and the uninstaller, with `scripts/windows/sign-files.ps1`, which also verifies them (`signtool verify /pa`). The
+  key is on a SafeNet eToken plugged into the obs-windows runner; the protected `WINDOWS_SIGN_PIN` (masked),
+  `WINDOWS_SIGN_CERT_FILE` (the certificate's public part on the runner) and `WINDOWS_SIGN_KEY_CONTAINER` go to
+  signtool's `/csp` / `/kc`, so no PIN dialog is needed. Only SYSTEM (the runner service) can use the token: SSH and
+  RDP sessions cannot (RDP redirects smart cards to the client). Never retry a failed signing in a loop: wrong PINs
+  lock the token. A failure fails the build
 - A version tag can be published again until production offers it or a newer one (`prod/latest.json`):
   `scripts/release/retag.sh vX.Y.Z [<commit>]` deletes its GitLab Release, package and tag and pushes it again; the
   pipeline replaces its `test/` and, after `deploy:prod`, `prod/` files. It refuses when production's version cannot
